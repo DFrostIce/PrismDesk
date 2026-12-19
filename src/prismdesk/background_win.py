@@ -434,6 +434,11 @@ def background_window_action(
             pass
         return target
 
+    def _hwnd_int(val: Any) -> int:
+        if isinstance(val, int):
+            return val
+        return int(getattr(val, "value", 0) or 0)
+
     if action == "click_pos":
         if x is None or y is None:
             return {"ok": False, "error": "Window-relative x and y are required for click_pos."}
@@ -441,11 +446,12 @@ def background_window_action(
         tx, ty = int(x), int(y)
         # Descend into direct child control at (x, y) and translate coordinates to child client space
         child = user32.ChildWindowFromPointEx(h, wt.POINT(tx, ty), 0x0001 | 0x0002)
-        if child and int(child) != int(hwnd):
+        child_i = _hwnd_int(child)
+        if child_i and child_i != int(hwnd):
             pt = wt.POINT(tx, ty)
-            if user32.MapWindowPoints(h, child, ctypes.byref(pt), 1):
+            if user32.MapWindowPoints(h, wt.HWND(child_i), ctypes.byref(pt), 1):
                 tx, ty = int(pt.x), int(pt.y)
-                target_h = child
+                target_h = wt.HWND(child_i)
         lp = _make_lparam(tx, ty)
         user32.PostMessageW(target_h, WM_MOUSEMOVE, 0, lp)
         if button == "right":
@@ -460,7 +466,7 @@ def background_window_action(
             "ok": True,
             "action": "click_pos",
             "hwnd": int(hwnd),
-            "target_hwnd": int(target_h),
+            "target_hwnd": _hwnd_int(target_h),
             "x": int(x),
             "y": int(y),
             "moved_cursor": False,
@@ -481,7 +487,7 @@ def background_window_action(
             "ok": True,
             "action": "type_chars",
             "hwnd": int(hwnd),
-            "target_hwnd": int(target_h),
+            "target_hwnd": _hwnd_int(target_h),
             "length": len(text),
             "moved_cursor": False,
             "stole_focus": False,
@@ -499,7 +505,7 @@ def background_window_action(
             "ok": True,
             "action": "keypress",
             "hwnd": int(hwnd),
-            "target_hwnd": int(target_h),
+            "target_hwnd": _hwnd_int(target_h),
             "key": key,
             "moved_cursor": False,
             "stole_focus": False,
