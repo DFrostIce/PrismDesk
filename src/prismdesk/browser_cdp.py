@@ -15,6 +15,7 @@ import base64
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -279,6 +280,18 @@ def _default_profile_dir() -> str:
     return path
 
 
+def _session_profile_dir(session_id: str) -> str:
+    """Return an isolated persistent Chromium user-data-dir for ``session_id``."""
+    sid = (session_id or "default").strip() or "default"
+    if sid == "default":
+        return _default_profile_dir()
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", sid).strip("._-") or "session"
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    path = os.path.join(base, "PrismDesk", "cdp_profiles", safe[:64])
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
 def _modifier_mask(modifiers: list[str] | None) -> int:
     mask = 0
     for m in modifiers or []:
@@ -302,18 +315,25 @@ class BackgroundBrowserCDP:
         self,
         profile_dir: str | None = None,
         on_screencast_frame: Callable[[bytes, dict[str, Any]], None] | None = None,
+        session_id: str = "default",
+        on_virtual_cursor: Callable[[str, int, int, bool, str], None] | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._pending_lock = threading.Lock()
         self._pending: dict[int, _PendingCall] = {}
 
-        self._profile_dir = profile_dir or _default_profile_dir()
+        self._session_id: str = (session_id or "default").strip() or "default"
+        self._profile_dir = profile_dir or _session_profile_dir(self._session_id)
         self._ephemeral_profile_dir: str | None = None
         self._on_screencast_frame = on_screencast_frame
+        self._on_virtual_cursor = on_virtual_cursor
         self._proc: subprocess.Popen[bytes] | None = None
         self._port: int = 0
         self._headless: bool = True
+        self._window_rect: tuple[int, int, int, int] | None = None
+        self._viewport_transform: tuple[float, float, float] | None = None
+        self._viewport_transform_ts: float = 0.0
         self._ws = None
         self._ws_ctx = None
         self._ws_url: str | None = None
@@ -327,6 +347,36 @@ class BackgroundBrowserCDP:
         self._cached_title: str = ""
         self._last_cursor_xy: tuple[int, int] | None = None
         self._last_click_ts: float = 0.0
+
+    @property
+    def session_id(self) -> str:
+        return self._session_id
+
+    @property
+    def headless(self) -> bool:
+        return self._headless
+
+    @property
+    def window_rect(self) -> tuple[int, int, int, int] | None:
+        return self._window_rect
+
+    def set_virtual_cursor_callback(
+        self, cb: Callable[[str, int, int, bool, str], None] | None
+    ) -> None:
+        """Attach a callback notified with (session_id, screen_x, screen_y, clicked, button) for visible sessions."""
+        self._on_virtual_cursor = cb
+
+    def session_info(self) -> dict[str, Any]:
+        return {
+            "session_id": self._session_id,
+            "running": self.is_running,
+            "headless": self._headless,
+            "url": self._cached_url,
+            "title": self._cached_title,
+            "viewport": {"width": self._viewport[0], "height": self._viewport[1]},
+            "window_rect": list(self._window_rect) if self._window_rect else None,
+            "screencast": self._screencast_active,
+        }
 
     def set_screencast_callback(
         self, cb: Callable[[bytes, dict[str, Any]], None] | None
@@ -490,8 +540,18 @@ class BackgroundBrowserCDP:
         headless: bool = True,
         width: int = 1280,
         height: int = 800,
+        window_rect: tuple[int, int, int, int] | None = None,
     ) -> None:
         if self.is_running:
+            if window_rect is not None and not self._headless:
+                self._window_rect = (
+                    int(window_rect[0]),
+                    int(window_rect[1]),
+                    max(320, int(window_rect[2])),
+                    max(240, int(window_rect[3])),
+                )
+                self._viewport_transform = None
+                self._apply_window_bounds_unlocked(self._window_rect)
             return
         exe = find_browser_executable()
         if not exe:
@@ -499,9 +559,21 @@ class BackgroundBrowserCDP:
                 "No Chromium browser (Google Chrome or Microsoft Edge) found for background browser mode."
             )
 
+        norm_rect: tuple[int, int, int, int] | None = None
+        if window_rect is not None:
+            norm_rect = (
+                int(window_rect[0]),
+                int(window_rect[1]),
+                max(320, int(window_rect[2])),
+                max(240, int(window_rect[3])),
+            )
+            width, height = norm_rect[2], norm_rect[3]
+
         for attempt in range(2):
             self._port = _find_free_port()
             self._headless = headless
+            self._window_rect = norm_rect
+            self._viewport_transform = None
             self._viewport = (max(320, int(width)), max(240, int(height)))
 
             args = [
@@ -516,6 +588,8 @@ class BackgroundBrowserCDP:
                 "--disable-backgrounding-occluded-windows",
                 "--mute-audio",
             ]
+            if norm_rect is not None and not headless:
+                args.append(f"--window-position={norm_rect[0]},{norm_rect[1]}")
             if os.environ.get("PRISMDESK_CDP_ALLOW_ELEVATED", "").strip() == "1":
                 args.append("--do-not-de-elevate")
             if headless:
@@ -635,16 +709,96 @@ class BackgroundBrowserCDP:
 
         self._cdp_unlocked("Page.enable", {})
         self._cdp_unlocked("Runtime.enable", {})
-        self._cdp_unlocked(
-            "Emulation.setDeviceMetricsOverride",
-            {
-                "width": self._viewport[0],
-                "height": self._viewport[1],
-                "deviceScaleFactor": 1,
-                "mobile": False,
-            },
-        )
+        if self._headless:
+            self._cdp_unlocked(
+                "Emulation.setDeviceMetricsOverride",
+                {
+                    "width": self._viewport[0],
+                    "height": self._viewport[1],
+                    "deviceScaleFactor": 1,
+                    "mobile": False,
+                },
+            )
+        elif self._window_rect is not None:
+            self._apply_window_bounds_unlocked(self._window_rect)
         self._start_screencast_unlocked()
+
+    def _apply_window_bounds_unlocked(self, rect: tuple[int, int, int, int]) -> None:
+        """Position a visible Chromium window cleanly via CDP Browser.setWindowBounds."""
+        try:
+            win = self._cdp_unlocked("Browser.getWindowForTarget", {})
+            wid = win.get("windowId")
+            if wid is not None:
+                self._cdp_unlocked(
+                    "Browser.setWindowBounds",
+                    {
+                        "windowId": wid,
+                        "bounds": {
+                            "left": int(rect[0]),
+                            "top": int(rect[1]),
+                            "width": int(rect[2]),
+                            "height": int(rect[3]),
+                            "windowState": "normal",
+                        },
+                    },
+                )
+        except Exception:
+            pass
+
+    def _get_viewport_screen_transform_unlocked(self) -> tuple[float, float, float] | None:
+        """Return (origin_x_px, origin_y_px, dpr) mapping viewport CSS coords to physical desktop pixels."""
+        if self._headless or self._ws is None:
+            return None
+        now = time.monotonic()
+        if self._viewport_transform is not None and (now - self._viewport_transform_ts) < 0.45:
+            return self._viewport_transform
+        try:
+            g = self._eval_unlocked(
+                "({sx: window.screenX, sy: window.screenY, ow: window.outerWidth, oh: window.outerHeight, "
+                "iw: window.innerWidth, ih: window.innerHeight, dpr: window.devicePixelRatio || 1})",
+                await_promise=False,
+                timeout_s=1.0,
+            )
+            if isinstance(g, dict) and g.get("iw") and g.get("ih"):
+                dpr = float(g.get("dpr") or 1.0)
+                ow = float(g.get("ow") or g["iw"])
+                oh = float(g.get("oh") or g["ih"])
+                iw = float(g["iw"])
+                ih = float(g["ih"])
+                frame_x = max(0.0, (ow - iw) / 2.0)
+                top_chrome = max(0.0, (oh - ih) - frame_x)
+                ox = (float(g.get("sx", 0)) + frame_x) * dpr
+                oy = (float(g.get("sy", 0)) + top_chrome) * dpr
+                self._viewport = (max(1, int(round(iw))), max(1, int(round(ih))))
+                self._viewport_transform = (ox, oy, dpr)
+                self._viewport_transform_ts = now
+                return self._viewport_transform
+        except Exception:
+            pass
+        return self._viewport_transform
+
+    def _emit_virtual_cursor_unlocked(
+        self,
+        vx: float,
+        vy: float,
+        *,
+        clicked: bool = False,
+        button: str = "left",
+    ) -> None:
+        """Project a visible-session CDP pointer action onto the desktop multi-cursor overlay."""
+        cb = self._on_virtual_cursor
+        if cb is None or self._headless:
+            return
+        tr = self._get_viewport_screen_transform_unlocked()
+        if tr is None:
+            return
+        ox, oy, dpr = tr
+        sx = int(round(ox + float(vx) * dpr))
+        sy = int(round(oy + float(vy) * dpr))
+        try:
+            cb(self._session_id, sx, sy, clicked, button)
+        except Exception:
+            pass
 
     def _cdp_unlocked(
         self, method: str, params: dict[str, Any] | None = None, timeout_s: float = 20.0
@@ -695,10 +849,16 @@ class BackgroundBrowserCDP:
         width: int = 1280,
         height: int = 800,
         wait_ms: int = 800,
+        window_rect: tuple[int, int, int, int] | None = None,
     ) -> dict[str, Any]:
         safe_url = _validate_browser_url(url)
         with self._lock:
-            self._ensure_started(headless=headless, width=width, height=height)
+            self._ensure_started(
+                headless=headless,
+                width=width,
+                height=height,
+                window_rect=window_rect,
+            )
             self._cdp_unlocked("Page.navigate", {"url": safe_url})
             deadline = time.monotonic() + max(0.15, wait_ms / 1000.0)
             while time.monotonic() < deadline:
@@ -711,17 +871,23 @@ class BackgroundBrowserCDP:
                     pass
                 time.sleep(0.05)
             info = self._eval_unlocked(
-                "({url: location.href, title: document.title})", await_promise=False
+                "({url: location.href, title: document.title, iw: window.innerWidth, ih: window.innerHeight})",
+                await_promise=False,
             ) or {}
             self._cached_url = str(info.get("url", url))
             self._cached_title = str(info.get("title", ""))
+            if not self._headless and info.get("iw") and info.get("ih"):
+                self._viewport = (max(1, int(info["iw"])), max(1, int(info["ih"])))
+                self._viewport_transform = None
             return {
                 "ok": True,
+                "session_id": self._session_id,
                 "url": self._cached_url,
                 "title": self._cached_title,
                 "headless": self._headless,
                 "screencast": self._screencast_active,
                 "viewport": {"width": self._viewport[0], "height": self._viewport[1]},
+                "window_rect": list(self._window_rect) if self._window_rect else None,
                 "moved_cursor": False,
                 "stole_focus": False,
             }
@@ -838,6 +1004,7 @@ class BackgroundBrowserCDP:
         """Send mouseMoved + mousePressed + mouseReleased pipelined, awaiting only the final ack."""
         self._last_cursor_xy = (round(tx), round(ty))
         self._last_click_ts = time.monotonic()
+        self._emit_virtual_cursor_unlocked(tx, ty, clicked=True, button=button)
         self._ws_send_fire_and_forget(
             "Input.dispatchMouseEvent",
             {"type": "mouseMoved", "x": tx, "y": ty, "modifiers": modifiers},
@@ -920,6 +1087,7 @@ class BackgroundBrowserCDP:
                 raise ValueError("move requires x and y.")
             tx, ty = float(x), float(y)
             self._last_cursor_xy = (round(tx), round(ty))
+            self._emit_virtual_cursor_unlocked(tx, ty, clicked=False)
             self._cdp_unlocked(
                 "Input.dispatchMouseEvent",
                 {"type": "mouseMoved", "x": tx, "y": ty, "modifiers": mod_mask},
@@ -933,6 +1101,7 @@ class BackgroundBrowserCDP:
             ey = float(step["end_y"])
             steps = max(2, min(40, int(step.get("steps", 8))))
             self._last_cursor_xy = (round(sx), round(sy))
+            self._emit_virtual_cursor_unlocked(sx, sy, clicked=True, button=button)
             self._ws_send_fire_and_forget("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": sx, "y": sy})
             self._ws_send_fire_and_forget(
                 "Input.dispatchMouseEvent",
@@ -943,6 +1112,7 @@ class BackgroundBrowserCDP:
                 ix = sx + (ex - sx) * frac
                 iy = sy + (ey - sy) * frac
                 self._last_cursor_xy = (round(ix), round(iy))
+                self._emit_virtual_cursor_unlocked(ix, iy, clicked=False)
                 self._ws_send_fire_and_forget(
                     "Input.dispatchMouseEvent",
                     {"type": "mouseMoved", "x": ix, "y": iy, "button": button, "buttons": 1},
@@ -956,6 +1126,7 @@ class BackgroundBrowserCDP:
         if action == "scroll":
             tx = float(x) if x is not None else self._viewport[0] / 2.0
             ty = float(y) if y is not None else self._viewport[1] / 2.0
+            self._emit_virtual_cursor_unlocked(tx, ty, clicked=False)
             self._cdp_unlocked(
                 "Input.dispatchMouseEvent",
                 {"type": "mouseWheel", "x": tx, "y": ty, "deltaX": float(dx), "deltaY": float(dy)},

@@ -27,6 +27,7 @@ from .background_win import (
 from .browser_cdp import BackgroundBrowserCDP
 from .capture import CaptureEngine, DEFAULT_IMAGE_FORMAT, ImageFormat
 from .control_bar import FloatingCommandBar
+from .coordination import ResourceLockManager, TaskLedger
 from .remote_target import (
     DEFAULT_CHILD_PORT,
     RemoteTargetClient,
@@ -50,7 +51,7 @@ from .input_engine import (
     is_sensitive_launch_target,
     launch_application,
 )
-from .overlay import ScreenOverlay, parse_capture_visible
+from .overlay import ScreenOverlay, parse_capture_visible, pick_agent_color
 from .safety import ControlMode, SafetyController, SafetySnapshot
 from .schemas import (
     Action,
@@ -100,8 +101,12 @@ BrowserToolAction = Literal[
     "reload",
     "eval_js",
     "list_tabs",
+    "list_sessions",
     "close",
 ]
+
+ResourceLockAction = Literal["acquire", "release", "renew", "list"]
+TaskRecordAction = Literal["start", "log", "finish", "get", "list", "export_html"]
 
 
 def _parse_hex_rgb(color: str | None) -> tuple[int, int, int] | None:
@@ -186,7 +191,10 @@ class PrismDeskRuntime:
         self.default_format: ImageFormat = default_format
         self.capture = CaptureEngine()
         self.input_engine = Win32InputEngine(dry_run=dry_run, cursor_speed=cursor_speed)
-        self.browser = BackgroundBrowserCDP()
+        self._browsers_lock = threading.RLock()
+        self._browsers: dict[str, BackgroundBrowserCDP] = {}
+        self.locks = ResourceLockManager()
+        self.ledger = TaskLedger()
         self.remote = RemoteTargetClient()
         self._capture_visible: dict[str, bool] = parse_capture_visible(
             capture_visible,
@@ -224,8 +232,77 @@ class PrismDeskRuntime:
         self._mon_cache_ts: float = 0.0
         self._mon_cache: tuple[list, Any] | None = None
         self._active_frame_stream: asyncio.Task | None = None
-        if enable_control_bar:
-            self.browser.set_screencast_callback(self._on_cdp_screencast)
+        # Initialize default browser session entry
+        self.get_browser("default", create=True)
+
+    @property
+    def browser(self) -> BackgroundBrowserCDP:
+        """Backwards-compatible accessor for the default CDP browser session."""
+        b = self.get_browser("default", create=True)
+        assert b is not None
+        return b
+
+    def get_browser(
+        self, session_id: str = "default", create: bool = True
+    ) -> BackgroundBrowserCDP | None:
+        """Return (or lazily create) an isolated CDP browser session from the pool."""
+        sid = (session_id or "default").strip() or "default"
+        with self._browsers_lock:
+            existing = self._browsers.get(sid)
+            if existing is not None or not create:
+                return existing
+            cb_stream = self._on_cdp_screencast if (sid == "default" and self.control_bar.enabled) else None
+            inst = BackgroundBrowserCDP(
+                session_id=sid,
+                on_screencast_frame=cb_stream,
+                on_virtual_cursor=self._on_cdp_virtual_cursor,
+            )
+            self._browsers[sid] = inst
+            return inst
+
+    def list_browser_sessions(self) -> list[dict[str, Any]]:
+        with self._browsers_lock:
+            return [b.session_info() for b in self._browsers.values()]
+
+    def _on_cdp_virtual_cursor(
+        self, session_id: str, screen_x: int, screen_y: int, clicked: bool, button: str
+    ) -> None:
+        """Project visible-session CDP pointer actions onto the desktop multi-cursor overlay."""
+        if not self.overlay.enabled:
+            return
+        self.overlay.set_agent_cursor(session_id, screen_x, screen_y)
+        if clicked:
+            self.overlay.show_click_ripple(
+                screen_x, screen_y, button=button, color=pick_agent_color(session_id)
+            )
+
+    def _auto_tile_window_rect(self, session_id: str) -> tuple[int, int, int, int] | None:
+        """Auto-tile multiple visible (headless=False) CDP browser sessions into clean desktop quadrants."""
+        mons = list_monitors()
+        if not mons:
+            return None
+        pm = mons[0]
+        with self._browsers_lock:
+            visible_ids = [
+                sid for sid, b in self._browsers.items() if b.is_running and not b.headless
+            ]
+            if session_id in visible_ids:
+                slot = visible_ids.index(session_id)
+            else:
+                slot = len(visible_ids)
+        # Only auto-tile when opening a 2nd+ visible session or a non-default named session
+        if slot == 0 and session_id == "default":
+            return None
+        margin = 18
+        usable_w = max(640, pm.width - margin * 3)
+        usable_h = max(480, pm.height - 96 - margin * 3)
+        half_w = usable_w // 2
+        half_h = usable_h // 2
+        col = slot % 2
+        row = (slot // 2) % 2
+        rx = pm.left + margin + col * (half_w + margin)
+        ry = pm.top + margin + row * (half_h + margin)
+        return (rx, ry, half_w, half_h)
 
     def _on_cdp_screencast(self, jpeg_bytes: bytes, meta: dict[str, Any]) -> None:
         """Zero-overhead push callback from Chrome Page.startScreencast -> Live PiP Viewport."""
@@ -315,7 +392,13 @@ class PrismDeskRuntime:
             except Exception:
                 pass
         self.remote.close()
-        self.browser.close()
+        with self._browsers_lock:
+            for b in list(self._browsers.values()):
+                try:
+                    b.close()
+                except Exception:
+                    pass
+            self._browsers.clear()
         self.safety.stop()
         self.control_bar.stop()
         self.overlay.stop()
@@ -905,44 +988,89 @@ class PrismDeskRuntime:
         actions: list[dict[str, Any]] | None = None,
         pace_ms: int = 0,
         diff_only: bool = False,
+        agent_id: str | None = None,
     ) -> list[ImageContent | TextContent]:
         self.start()
+        t0 = time.perf_counter()
         paused, reason = self.safety.is_paused()
         if paused:
             return [self._paused_error_text(f"bg_action.{action}", reason)]
-        if action == "batch" or (actions is not None and len(actions) > 0):
-            if not actions:
-                return [self._text({"ok": False, "error": "action='batch' requires a non-empty 'actions' list."})]
-            res = background_window_batch(
-                hwnd=hwnd,
-                actions=actions,
-                pace_ms=pace_ms,
-                abort_check=self.safety.check_interrupted,
+
+        # Optional conflict guard when an agent_id is supplied (prevents silent clobbering of locked HWNDs)
+        temp_lock_acquired = False
+        res_key = f"hwnd:{int(hwnd)}"
+        if agent_id:
+            lock_res = self.locks.acquire(res_key, owner=agent_id, ttl_s=15.0, wait_ms=0)
+            if not lock_res.get("ok"):
+                return [self._text({**lock_res, "hwnd": hwnd, **self._timing_meta(mark_action=False)})]
+            temp_lock_acquired = not bool(lock_res.get("renewed"))
+
+        try:
+            if action == "batch" or (actions is not None and len(actions) > 0):
+                if not actions:
+                    return [self._text({"ok": False, "error": "action='batch' requires a non-empty 'actions' list."})]
+                res = background_window_batch(
+                    hwnd=hwnd,
+                    actions=actions,
+                    pace_ms=pace_ms,
+                    abort_check=self.safety.check_interrupted,
+                )
+                desc = f"bg batch ({res.get('completed_steps', 0)}/{res.get('total_steps', 0)} steps)"
+            else:
+                res = background_window_action(
+                    hwnd=hwnd,
+                    action=action,
+                    name=name,
+                    name_regex=name_regex,
+                    control_type=control_type,
+                    automation_id=automation_id,
+                    text=text,
+                    x=x,
+                    y=y,
+                    button=button,
+                    key=key,
+                )
+                desc = f"bg {action}"
+                if name:
+                    desc += f' "{name[:28]}"'
+                elif text:
+                    desc += f" ({len(text)} chars)"
+                elif x is not None and y is not None:
+                    desc += f" ({x}, {y})"
+                elif key:
+                    desc += f" {key}"
+
+            # Project virtual cursor onto visible desktop overlay when agent_id is active
+            if res.get("ok") and agent_id and self.overlay.enabled and x is not None and y is not None:
+                try:
+                    import ctypes
+                    import ctypes.wintypes as wt
+
+                    rc = wt.RECT()
+                    if ctypes.WinDLL("user32").GetWindowRect(wt.HWND(int(hwnd)), ctypes.byref(rc)):
+                        sx = int(rc.left) + int(x)
+                        sy = int(rc.top) + int(y)
+                        self.overlay.set_agent_cursor(agent_id, sx, sy)
+                        if action == "click_pos":
+                            self.overlay.show_click_ripple(
+                                sx, sy, button=button, color=pick_agent_color(agent_id)
+                            )
+                except Exception:
+                    pass
+
+            # Auto-log step if agent has an active task record
+            self.ledger.log_for_agent(
+                agent_id or "default",
+                tool="bg_action",
+                summary=desc,
+                ok=bool(res.get("ok")),
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                target=res_key,
+                resources=[res_key],
             )
-            desc = f"bg batch ({res.get('completed_steps', 0)}/{res.get('total_steps', 0)} steps)"
-        else:
-            res = background_window_action(
-                hwnd=hwnd,
-                action=action,
-                name=name,
-                name_regex=name_regex,
-                control_type=control_type,
-                automation_id=automation_id,
-                text=text,
-                x=x,
-                y=y,
-                button=button,
-                key=key,
-            )
-            desc = f"bg {action}"
-            if name:
-                desc += f' "{name[:28]}"'
-            elif text:
-                desc += f" ({len(text)} chars)"
-            elif x is not None and y is not None:
-                desc += f" ({x}, {y})"
-            elif key:
-                desc += f" {key}"
+        finally:
+            if temp_lock_acquired and agent_id:
+                self.locks.release(res_key, owner=agent_id)
 
         if res.get("ok") and self.control_bar.enabled:
             try:
@@ -986,35 +1114,64 @@ class PrismDeskRuntime:
         screenshot: bool,
         fmt: ImageFormat,
         quality: int,
+        session_id: str = "default",
+        window_rect: list[int] | None = None,
+        agent_id: str | None = None,
     ) -> list[ImageContent | TextContent]:
         self.start()
+        t0 = time.perf_counter()
         paused, reason = self.safety.is_paused()
         if paused:
             return [self._paused_error_text("browser_open", reason)]
+        sid = (session_id or "default").strip() or "default"
         try:
-            res = self.browser.open_url(
-                url=url, headless=headless, width=width, height=height, wait_ms=wait_ms
+            browser = self.get_browser(sid, create=True)
+            assert browser is not None
+            rect_tuple: tuple[int, int, int, int] | None = None
+            if window_rect is not None and len(window_rect) == 4:
+                rect_tuple = (int(window_rect[0]), int(window_rect[1]), int(window_rect[2]), int(window_rect[3]))
+            elif not headless:
+                rect_tuple = self._auto_tile_window_rect(sid)
+
+            res = browser.open_url(
+                url=url,
+                headless=headless,
+                width=width,
+                height=height,
+                wait_ms=wait_ms,
+                window_rect=rect_tuple,
+            )
+            self.ledger.log_for_agent(
+                agent_id or sid,
+                tool="browser_open",
+                summary=f"open {url[:80]} ({'headless' if headless else 'visible'})",
+                ok=bool(res.get("ok")),
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                target=f"cdp:{sid}",
+                resources=[f"cdp:{sid}"],
             )
             frame = None
             meta = {}
-            if screenshot or self.control_bar.enabled:
-                frame, meta = self.browser.screenshot(
+            if screenshot or (self.control_bar.enabled and sid == "default"):
+                frame, meta = browser.screenshot(
                     fmt=fmt if screenshot else "jpeg",
                     quality=quality if screenshot else 72,
                     full_page=False,
                     capture_engine=self.capture,
                 )
-                self.control_bar.update_pip(
-                    image_bytes=frame.data,
-                    source_label=f"CDP BROWSER ({meta.get('title') or url[:30]})",
-                    action_text=f"open {url[:56]}",
-                    source_size=(frame.width, frame.height),
-                )
+                if self.control_bar.enabled:
+                    self.control_bar.update_pip(
+                        image_bytes=frame.data,
+                        source_label=f"CDP [{sid}] ({meta.get('title') or url[:24]})",
+                        action_text=f"open {url[:56]}",
+                        source_size=(frame.width, frame.height),
+                    )
             if not screenshot or frame is None:
                 return [self._text({**res, **self._timing_meta(mark_action=True)})]
             payload = {
                 **res,
                 **meta,
+                "session_id": sid,
                 "image": {
                     "format": frame.format,
                     "width": frame.width,
@@ -1038,6 +1195,7 @@ class PrismDeskRuntime:
                 self._text(
                     {
                         "ok": False,
+                        "session_id": sid,
                         "error": str(exc),
                         **self._timing_meta(mark_action=False),
                     }
@@ -1051,10 +1209,15 @@ class PrismDeskRuntime:
         full_page: bool,
         diff_only: bool = False,
         max_dim: int = 0,
+        session_id: str = "default",
     ) -> list[ImageContent | TextContent]:
         self.start()
+        sid = (session_id or "default").strip() or "default"
         try:
-            frame, meta = self.browser.screenshot(
+            browser = self.get_browser(sid, create=False)
+            if browser is None:
+                raise RuntimeError(f"Browser session {sid!r} is not open. Call browser_open(url, session_id={sid!r}) first.")
+            frame, meta = browser.screenshot(
                 fmt=fmt,
                 quality=quality,
                 full_page=full_page,
@@ -1064,12 +1227,13 @@ class PrismDeskRuntime:
             )
             self.control_bar.update_pip(
                 image_bytes=frame.data,
-                source_label=f"CDP BROWSER ({meta.get('title') or meta.get('url', '')[:28]})",
+                source_label=f"CDP [{sid}] ({meta.get('title') or meta.get('url', '')[:24]})",
                 action_text="browser_screenshot",
                 source_size=(frame.width, frame.height),
             )
             payload = {
                 "ok": True,
+                "session_id": sid,
                 **meta,
                 "image": {
                     "format": frame.format,
@@ -1092,25 +1256,29 @@ class PrismDeskRuntime:
         except Exception as exc:
             return [
                 self._text(
-                    {"ok": False, "error": str(exc), **self._timing_meta(mark_action=False)}
+                    {"ok": False, "session_id": sid, "error": str(exc), **self._timing_meta(mark_action=False)}
                 )
             ]
 
-    def _browser_dom_sync(self, max_elements: int) -> list[TextContent]:
+    def _browser_dom_sync(self, max_elements: int, session_id: str = "default") -> list[TextContent]:
         self.start()
+        sid = (session_id or "default").strip() or "default"
         try:
-            res = self.browser.get_dom(max_elements=max_elements)
+            browser = self.get_browser(sid, create=False)
+            if browser is None:
+                raise RuntimeError(f"Browser session {sid!r} is not open. Call browser_open(url, session_id={sid!r}) first.")
+            res = browser.get_dom(max_elements=max_elements)
             self.control_bar.update_pip(
                 image_bytes=None,
-                source_label=f"CDP BROWSER ({res.get('title') or ''})",
+                source_label=f"CDP [{sid}] ({res.get('title') or ''})",
                 action_text=f"inspect DOM ({res.get('count', 0)} elements)",
                 auto_show=False,
             )
-            return [self._text({**res, **self._timing_meta(mark_action=False)})]
+            return [self._text({"session_id": sid, **res, **self._timing_meta(mark_action=False)})]
         except Exception as exc:
             return [
                 self._text(
-                    {"ok": False, "error": str(exc), **self._timing_meta(mark_action=False)}
+                    {"ok": False, "session_id": sid, "error": str(exc), **self._timing_meta(mark_action=False)}
                 )
             ]
 
@@ -1144,34 +1312,59 @@ class PrismDeskRuntime:
         optional: bool = False,
         diff_only: bool = False,
         max_dim: int = 0,
+        session_id: str = "default",
+        agent_id: str | None = None,
     ) -> list[ImageContent | TextContent]:
         self.start()
+        t0 = time.perf_counter()
+        sid = (session_id or "default").strip() or "default"
+        if action == "list_sessions":
+            return [
+                self._text(
+                    {
+                        "ok": True,
+                        "action": "list_sessions",
+                        "sessions": self.list_browser_sessions(),
+                        **self._timing_meta(mark_action=False),
+                    }
+                )
+            ]
         if action not in ("close", "list_tabs"):
             paused, reason = self.safety.is_paused()
             if paused:
                 return [self._paused_error_text(f"browser_act.{action}", reason)]
         try:
             if action == "close":
-                self.browser.close()
+                with self._browsers_lock:
+                    browser = self._browsers.get(sid)
+                    if browser is not None:
+                        browser.close()
+                        if sid != "default":
+                            self._browsers.pop(sid, None)
+                self.overlay.end_agent_cursor(sid)
                 self.control_bar.update_pip(
                     image_bytes=None,
-                    source_label="CDP BROWSER (closed)",
-                    action_text="browser closed (0 MB RAM)",
+                    source_label=f"CDP [{sid}] (closed)",
+                    action_text=f"session {sid} closed (0 MB RAM)",
                     auto_show=False,
                     auto_hide_ms=2200,
                 )
                 return [
                     self._text(
-                        {"ok": True, "action": "close", **self._timing_meta(mark_action=True)}
+                        {"ok": True, "action": "close", "session_id": sid, **self._timing_meta(mark_action=True)}
                     )
                 ]
+            browser = self.get_browser(sid, create=False)
+            if browser is None:
+                raise RuntimeError(f"Browser session {sid!r} is not open. Call browser_open(url, session_id={sid!r}) first.")
             if action == "list_tabs":
-                tabs = self.browser.list_tabs()
+                tabs = browser.list_tabs()
                 return [
                     self._text(
                         {
                             "ok": True,
                             "action": "list_tabs",
+                            "session_id": sid,
                             "tabs": tabs,
                             **self._timing_meta(mark_action=False),
                         }
@@ -1180,14 +1373,14 @@ class PrismDeskRuntime:
             if action == "batch" or (actions is not None and len(actions) > 0):
                 if not actions:
                     raise ValueError("action='batch' requires a non-empty 'actions' list.")
-                res = self.browser.act_batch(
+                res = browser.act_batch(
                     actions=actions,
                     pace_ms=pace_ms,
                     stop_check=self.safety.check_interrupted,
                 )
                 desc = f"batch ({res.get('completed_steps', 0)}/{res.get('total_steps', 0)} steps in {res.get('elapsed_ms', 0)} ms)"
             elif action == "reflex":
-                res = self.browser.reflex(
+                res = browser.reflex(
                     selector=selector,
                     js_condition=expression,
                     action=reflex_action,
@@ -1200,7 +1393,7 @@ class PrismDeskRuntime:
                 )
                 desc = f"reflex {reflex_action} ({res.get('fires', 0)} fires in {res.get('elapsed_ms', 0)} ms)"
             else:
-                res = self.browser.act(
+                res = browser.act(
                     action=action,
                     x=x,
                     y=y,
@@ -1232,6 +1425,16 @@ class PrismDeskRuntime:
                 elif key:
                     desc += f" {key}"
 
+            self.ledger.log_for_agent(
+                agent_id or sid,
+                tool="browser_act",
+                summary=desc,
+                ok=bool(res.get("ok", True)),
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                target=f"cdp:{sid}",
+                resources=[f"cdp:{sid}"],
+            )
+
             cxy = (
                 (int(res["x"]), int(res["y"]))
                 if (res.get("x") is not None and res.get("y") is not None)
@@ -1241,7 +1444,7 @@ class PrismDeskRuntime:
             meta: dict[str, Any] = {}
             if screenshot:
                 time.sleep(0.05)
-                frame, meta = self.browser.screenshot(
+                frame, meta = browser.screenshot(
                     fmt=fmt,
                     quality=quality,
                     full_page=False,
@@ -1252,15 +1455,15 @@ class PrismDeskRuntime:
                 if self.control_bar.enabled:
                     self.control_bar.update_pip(
                         image_bytes=frame.data,
-                        source_label=f"CDP BROWSER ({meta.get('title') or meta.get('url', '')[:28]})",
+                        source_label=f"CDP [{sid}] ({meta.get('title') or meta.get('url', '')[:24]})",
                         action_text=desc,
                         cursor_xy=cxy,
                         source_size=(frame.width, frame.height),
                         clicked=(action in ("click", "double_click", "batch", "reflex")),
                     )
-            elif self.control_bar.enabled:
-                if self.browser.screencast_active:
-                    cm = self.browser.cached_meta
+            elif self.control_bar.enabled and sid == "default":
+                if browser.screencast_active:
+                    cm = browser.cached_meta
                     vp = cm.get("viewport") or {}
                     self.control_bar.update_pip(
                         image_bytes=None,
@@ -1271,7 +1474,7 @@ class PrismDeskRuntime:
                         clicked=(action in ("click", "double_click", "batch", "reflex")),
                     )
                 else:
-                    frame, meta = self.browser.screenshot(fmt="jpeg", quality=72, full_page=False)
+                    frame, meta = browser.screenshot(fmt="jpeg", quality=72, full_page=False)
                     self.control_bar.update_pip(
                         image_bytes=frame.data,
                         source_label=f"CDP BROWSER ({meta.get('title') or meta.get('url', '')[:28]})",
@@ -1282,8 +1485,9 @@ class PrismDeskRuntime:
                     )
 
             if not screenshot or frame is None:
-                return [self._text({**res, **self._timing_meta(mark_action=True)})]
+                return [self._text({"session_id": sid, **res, **self._timing_meta(mark_action=True)})]
             payload = {
+                "session_id": sid,
                 **res,
                 **meta,
                 "image": {
@@ -1307,7 +1511,7 @@ class PrismDeskRuntime:
         except Exception as exc:
             return [
                 self._text(
-                    {"ok": False, "action": action, "error": str(exc), **self._timing_meta(mark_action=False)}
+                    {"ok": False, "action": action, "session_id": sid, "error": str(exc), **self._timing_meta(mark_action=False)}
                 )
             ]
 
@@ -1557,6 +1761,7 @@ class PrismDeskRuntime:
         require_human: bool,
         monitor: int | None,
         max_dim: int,
+        agent_id: str | None = None,
     ) -> list[TextContent]:
         self.start()
         # In Hands-Free mode, auto-approve unless the caller explicitly demands human confirmation
@@ -1567,6 +1772,7 @@ class PrismDeskRuntime:
                         "ok": True,
                         "approved": True,
                         "reason": "hands_free_auto",
+                        "agent_id": agent_id,
                         "mode": "hands_free",
                         "elapsed_ms": 0.0,
                         **self._timing_meta(mark_action=False),
@@ -1574,6 +1780,7 @@ class PrismDeskRuntime:
                 )
             ]
         px = py = None
+        ring_id = f"_pd_confirm_ring_{agent_id or 'default'}"
         if x is not None and y is not None:
             cs, _monitors = self._build_space(monitor, max_dim)
             px, py = canonical_to_physical(cs, x, y)
@@ -1581,13 +1788,13 @@ class PrismDeskRuntime:
             self.overlay.add_annotations(
                 [
                     {
-                        "id": "_pd_confirm_ring",
+                        "id": ring_id,
                         "kind": "circle",
                         "x": x,
                         "y": y,
                         "radius": 28,
                         "color": "orange",
-                        "label": title,
+                        "label": f"[{agent_id}] {title}" if agent_id else title,
                         "ttl_ms": timeout_ms,
                     }
                 ],
@@ -1601,20 +1808,188 @@ class PrismDeskRuntime:
                 physical_x=px,
                 physical_y=py,
                 timeout_ms=timeout_ms,
+                agent_id=agent_id,
             )
         finally:
-            self.overlay.clear_annotations(ids=["_pd_confirm_ring"])
+            self.overlay.clear_annotations(ids=[ring_id])
+
+        self.ledger.log_for_agent(
+            agent_id or "default",
+            tool="confirm_action",
+            summary=f"{title} -> {'approved' if res.get('approved') else 'denied'} ({res.get('reason', '')})",
+            ok=bool(res.get("approved")),
+            elapsed_ms=float(res.get("elapsed_ms", 0.0)),
+        )
 
         return [
             self._text(
                 {
                     "ok": True,
+                    "agent_id": agent_id,
                     **res,
                     "mode": self.safety.mode,
                     **self._timing_meta(mark_action=False),
                 }
             )
         ]
+
+    def _resource_lock_sync(
+        self,
+        action: ResourceLockAction,
+        resource: str | None,
+        agent_id: str,
+        ttl_s: float,
+        wait_ms: int,
+        force: bool,
+        metadata: dict[str, Any] | None,
+    ) -> list[TextContent]:
+        self.start()
+        try:
+            if action == "list":
+                leases = self.locks.list_leases()
+                return [
+                    self._text(
+                        {
+                            "ok": True,
+                            "action": "list",
+                            "count": len(leases),
+                            "leases": leases,
+                            **self._timing_meta(mark_action=False),
+                        }
+                    )
+                ]
+            if not resource:
+                raise ValueError(f"resource is required for resource_lock action={action!r}.")
+            if action == "acquire":
+                res = self.locks.acquire(
+                    resource=resource,
+                    owner=agent_id,
+                    ttl_s=ttl_s,
+                    wait_ms=wait_ms,
+                    metadata=metadata,
+                )
+            elif action == "renew":
+                res = self.locks.renew(resource=resource, owner=agent_id, ttl_s=ttl_s)
+            elif action == "release":
+                res = self.locks.release(resource=resource, owner=agent_id, force=force)
+            else:
+                raise ValueError(f"Unsupported resource_lock action: {action!r}")
+            return [self._text({**res, "action": action, **self._timing_meta(mark_action=False)})]
+        except Exception as exc:
+            return [
+                self._text(
+                    {"ok": False, "action": action, "error": str(exc), **self._timing_meta(mark_action=False)}
+                )
+            ]
+
+    def _task_record_sync(
+        self,
+        action: TaskRecordAction,
+        task_id: str | None,
+        agent_id: str,
+        goal: str | None,
+        tool_name: str | None,
+        summary: str | None,
+        ok: bool,
+        elapsed_ms: float,
+        target: str | None,
+        files_touched: list[str] | None,
+        verification: str | list[str] | None,
+        cost_usd: float | None,
+        tokens: dict[str, Any] | int | None,
+        status: str,
+        export_html: bool,
+        limit: int,
+    ) -> list[TextContent]:
+        self.start()
+        try:
+            if action == "start":
+                if not goal:
+                    raise ValueError("goal is required for task_record(action='start').")
+                res = self.ledger.start_task(goal=goal, agent_id=agent_id, task_id=task_id)
+                return [self._text({**res, "action": "start", **self._timing_meta(mark_action=False)})]
+            if action == "log":
+                tid = task_id or self.ledger.active_task_id(agent_id)
+                if not tid:
+                    raise ValueError("No active task for this agent. Pass task_id or call task_record(action='start') first.")
+                ver_str = (
+                    "; ".join(str(v) for v in verification)
+                    if isinstance(verification, list)
+                    else verification
+                )
+                res = self.ledger.log_step(
+                    task_id=tid,
+                    tool=tool_name or "note",
+                    summary=summary or "",
+                    ok=ok,
+                    elapsed_ms=elapsed_ms,
+                    target=target,
+                    files_touched=files_touched,
+                    verification=ver_str,
+                )
+                return [self._text({**res, "action": "log", **self._timing_meta(mark_action=False)})]
+            if action == "finish":
+                tid = task_id or self.ledger.active_task_id(agent_id)
+                if not tid:
+                    raise ValueError("No active task to finish. Pass task_id.")
+                res = self.ledger.finish_task(
+                    task_id=tid,
+                    status=status,
+                    verification=verification,
+                    summary=summary,
+                    files_touched=files_touched,
+                    cost_usd=cost_usd,
+                    tokens=tokens,
+                    export_html=export_html,
+                )
+                return [self._text({**res, "action": "finish", **self._timing_meta(mark_action=False)})]
+            if action == "get":
+                tid = task_id or self.ledger.active_task_id(agent_id)
+                if not tid:
+                    raise ValueError("task_id is required for task_record(action='get').")
+                rec = self.ledger.get_task(tid)
+                if rec is None:
+                    return [self._text({"ok": False, "action": "get", "error": f"Task not found: {tid}"})]
+                return [self._text({"ok": True, "action": "get", "record": rec, **self._timing_meta(mark_action=False)})]
+            if action == "list":
+                rows = self.ledger.list_tasks(
+                    limit=limit,
+                    agent_id=agent_id if agent_id and agent_id != "all" else None,
+                )
+                return [
+                    self._text(
+                        {
+                            "ok": True,
+                            "action": "list",
+                            "count": len(rows),
+                            "tasks": rows,
+                            **self._timing_meta(mark_action=False),
+                        }
+                    )
+                ]
+            if action == "export_html":
+                tid = task_id or self.ledger.active_task_id(agent_id)
+                if not tid:
+                    raise ValueError("task_id is required for task_record(action='export_html').")
+                html_path = self.ledger.export_html(tid)
+                return [
+                    self._text(
+                        {
+                            "ok": True,
+                            "action": "export_html",
+                            "task_id": tid,
+                            "html_path": html_path,
+                            **self._timing_meta(mark_action=False),
+                        }
+                    )
+                ]
+            raise ValueError(f"Unsupported task_record action: {action!r}")
+        except Exception as exc:
+            return [
+                self._text(
+                    {"ok": False, "action": action, "error": str(exc), **self._timing_meta(mark_action=False)}
+                )
+            ]
 
     def _set_control_mode_sync(
         self,
@@ -2018,12 +2393,13 @@ def create_server(
     mcp = FastMCP(
         name="prismdesk",
         instructions=(
-            "PrismDesk is a universal Windows desktop control & visual guidance MCP server with ZERO-INTERFERENCE background backends.\n"
+            "PrismDesk is a universal Windows desktop control & visual guidance MCP server with ZERO-INTERFERENCE background backends and parallel multi-agent coordination.\n"
             "AUTOMATIC BACKEND SELECTION (always pick the least intrusive backend so the user can keep using their mouse/keyboard!):\n"
-            "1. WEB / BROWSER TASKS -> Use `browser_open`, `browser_dom`, `browser_act`, `browser_screenshot` (runs Chrome/Edge via CDP with a completely independent virtual cursor + live push screencast PiP; use `browser_act(action='batch', actions=[...])` with `if_exists`, `wait_and_click`, `fill_form`, `wait_for` to finish multi-step web flows in 1 turn at ~0.6 ms/click, `action='reflex'` for ~1 ms local real-time reactions, and `diff_only=True` for compact changed-region screenshots; call `browser_act(action='close')` when finished).\n"
-            "2. BACKGROUND NATIVE WINDOWS APPS -> Use `list_windows` -> `bg_screenshot(hwnd, diff_only=...)` + `bg_action(hwnd, action='batch', actions=[...])` (PrintWindow + UIA Invoke/Value/Toggle/Select + PostMessageW — ZERO cursor movement and ZERO focus stealing!).\n"
+            "1. WEB / BROWSER TASKS -> Use `browser_open`, `browser_dom`, `browser_act`, `browser_screenshot` (runs Chrome/Edge via CDP with a completely independent virtual cursor + live push screencast PiP; pass distinct `session_id` values to run multiple parallel browsers simultaneously—with `headless=False`, PrismDesk auto-tiles them on the desktop and renders simultaneous color-coded AI cursors + trails; use `browser_act(action='batch', actions=[...])` with `if_exists`, `wait_and_click`, `fill_form`, `wait_for`, `action='reflex'`, `action='list_sessions'`, and `action='close'` when finished).\n"
+            "2. BACKGROUND NATIVE WINDOWS APPS -> Use `list_windows` -> `bg_screenshot(hwnd, diff_only=...)` + `bg_action(hwnd, action='batch', actions=[...], agent_id=...)` (PrintWindow + UIA Invoke/Value/Toggle/Select + PostMessageW — ZERO cursor movement and ZERO focus stealing, with live virtual cursor projection when `agent_id` is set).\n"
             "3. ISOLATED FULL WINDOWS DESKTOP (Native Windows Child Session, Sandbox, or VM) -> Call `remote_target(action='launch_child_session')` to open and auto-connect to a native Windows Child Session (100% independent cursor/focus on the same PC with zero VM overhead; run `prismdesk setup-msrdpex` or `remote_target(action='setup_msrdpex')` once to install verified Devolutions MsRdpEx), then proxy any tool via `remote_target(action='call', tool_name=..., arguments=...)`.\n"
             "4. LIVE FOREGROUND DESKTOP -> Use `screenshot(diff_only=...)`, `inspect_ui`, `click_element`, `act` (supports `wait_for_change` and UIA `click_element` right inside batches!), `overlay_draw` when helping directly on the user's active screen.\n"
+            "5. PARALLEL MULTI-AGENT COORDINATION & AUDIT -> Use `resource_lock` to acquire cross-process leases on shared targets (`foreground`, `hwnd:<id>`, `cdp:<session_id>`, `file:<path>`) so parallel agents never clobber each other; pass `agent_id` on `confirm_action` so concurrent approvals batch cleanly into one Approval Tray; use `task_record` (`start`/`log`/`finish`/`get`/`list`/`export_html`) to produce verifiable per-task JSON + HTML audit records (goal, steps, files touched, verification, cost).\n"
             "- Use `watch_screen` at up to 60 Hz (`poll_ms=16`) with optional `region`, `target_color`, and `on_trigger` actions for instant local desktop reflexes without LLM round-trip latency.\n"
             "- Before destructive actions in supervised mode, call `confirm_action`. For unattended runs, use `set_control_mode(mode='hands_free')`.\n"
             "- Always check `user_messages` in tool responses (live redirects from the `Ctrl+Alt+Space` Floating Command Bar)."
@@ -2779,10 +3155,14 @@ def create_server(
             default=False,
             description="Force popup even in hands_free mode (default false: auto-approves in hands_free mode).",
         ),
+        agent_id: Optional[str] = Field(
+            default=None,
+            description="Optional agent identifier (e.g. 'agent-1', 'research') shown as a color-coded badge; concurrent requests batch into one Approval Tray.",
+        ),
         monitor: MonitorParam = None,
         max_dim: MaxDimParam = rt.default_max_dim,
     ) -> list[TextContent]:
-        """Show an interactive on-screen Allow/Cancel popup near (x, y); auto-approves in hands_free mode."""
+        """Show an interactive Allow/Cancel card (automatically batching parallel agents into one Approval Tray); auto-approves in hands_free mode."""
         return await anyio.to_thread.run_sync(
             rt._confirm_action_sync,
             title,
@@ -2793,6 +3173,7 @@ def create_server(
             require_human,
             monitor,
             max_dim,
+            agent_id,
         )
 
     @mcp.tool(structured_output=False)
@@ -2905,6 +3286,10 @@ def create_server(
             default=False,
             description="When screenshot=true, crop to only the changed region since the previous capture.",
         ),
+        agent_id: Optional[str] = Field(
+            default=None,
+            description="Optional agent identifier for multi-cursor virtual pointer projection, HWND conflict checks, and auto task logging.",
+        ),
     ) -> list[ImageContent | TextContent]:
         """Control a background Windows app (single or 100-step batch) WITHOUT moving the user's cursor or stealing window focus."""
         return await anyio.to_thread.run_sync(
@@ -2927,16 +3312,17 @@ def create_server(
             actions,
             pace_ms,
             diff_only,
+            agent_id,
         )
 
-    # ---- Zero-Cursor-Steal Backend 2: Independent Background Browser (CDP) ----
+    # ---- Zero-Cursor-Steal Backend 2: Independent Background Browser Pool (CDP) ----
 
     @mcp.tool(structured_output=False)
     async def browser_open(
         url: str = Field(..., description="URL to open in the isolated background browser e.g. 'https://example.com'."),
         headless: bool = Field(
             default=True,
-            description="Run completely hidden in background (default true; false opens a separate window).",
+            description="Run completely hidden in background (default true; false opens a visible tiled window with live desktop multi-cursor overlay).",
         ),
         width: int = Field(default=1280, ge=320, le=2560, description="Viewport width px (default 1280)."),
         height: int = Field(default=800, ge=240, le=1600, description="Viewport height px (default 800)."),
@@ -2944,10 +3330,35 @@ def create_server(
         screenshot: bool = Field(default=True, description="Return a screenshot after opening (default true)."),
         format: FormatParam = rt.default_format,
         quality: QualityParam = 82,
+        session_id: str = Field(
+            default="default",
+            description="Isolated browser session ID (default 'default'). Pass distinct IDs like 'agent-1', 'agent-2' to run multiple parallel browsers simultaneously.",
+        ),
+        window_rect: Optional[list[int]] = Field(
+            default=None,
+            min_length=4,
+            max_length=4,
+            description="Optional [x, y, width, height] screen rect when headless=false (omit to auto-tile multiple visible sessions cleanly).",
+        ),
+        agent_id: Optional[str] = Field(
+            default=None,
+            description="Optional agent identifier for task audit logging (defaults to session_id).",
+        ),
     ) -> list[ImageContent | TextContent]:
-        """Open a URL in a dedicated Chrome/Edge CDP browser with its own independent virtual cursor (zero interference)."""
+        """Open a URL in a dedicated Chrome/Edge CDP browser session with its own independent virtual cursor (supports parallel tiled sessions)."""
         return await anyio.to_thread.run_sync(
-            rt._browser_open_sync, url, headless, width, height, wait_ms, screenshot, format, quality
+            rt._browser_open_sync,
+            url,
+            headless,
+            width,
+            height,
+            wait_ms,
+            screenshot,
+            format,
+            quality,
+            session_id,
+            window_rect,
+            agent_id,
         )
 
     @mcp.tool(structured_output=False)
@@ -2962,10 +3373,14 @@ def create_server(
         max_dim: int = Field(
             default=0, ge=0, le=2560, description="Optional max dimension px to downscale for faster vision turns (0=native viewport)."
         ),
+        session_id: str = Field(
+            default="default",
+            description="Target CDP browser session ID (default 'default').",
+        ),
     ) -> list[ImageContent | TextContent]:
-        """Capture a screenshot (or compact diff crop) of the background CDP browser without touching the user's screen or cursor."""
+        """Capture a screenshot (or compact diff crop) of a background CDP browser session without touching the user's screen or cursor."""
         return await anyio.to_thread.run_sync(
-            rt._browser_screenshot_sync, format, quality, full_page, diff_only, max_dim
+            rt._browser_screenshot_sync, format, quality, full_page, diff_only, max_dim, session_id
         )
 
     @mcp.tool(structured_output=False)
@@ -2973,15 +3388,19 @@ def create_server(
         max_elements: int = Field(
             default=100, ge=5, le=300, description="Max interactive visible DOM elements to return (default 100)."
         ),
+        session_id: str = Field(
+            default="default",
+            description="Target CDP browser session ID (default 'default').",
+        ),
     ) -> list[TextContent]:
-        """Extract visible interactive DOM elements (text, CSS selectors, bounding boxes) from the background browser."""
-        return await anyio.to_thread.run_sync(rt._browser_dom_sync, max_elements)
+        """Extract visible interactive DOM elements (text, CSS selectors, bounding boxes) from a background CDP browser session."""
+        return await anyio.to_thread.run_sync(rt._browser_dom_sync, max_elements, session_id)
 
     @mcp.tool(structured_output=False)
     async def browser_act(
         action: BrowserToolAction = Field(
             ...,
-            description="Action: click|double_click|move|drag|scroll|type|keypress|wait|wait_for|if_exists|wait_and_click|fill_form|batch|reflex|navigate|back|forward|reload|eval_js|list_tabs|close.",
+            description="Action: click|double_click|move|drag|scroll|type|keypress|wait|wait_for|if_exists|wait_and_click|fill_form|batch|reflex|navigate|back|forward|reload|eval_js|list_tabs|list_sessions|close.",
         ),
         x: Optional[int] = Field(default=None, description="Viewport X px for click/move/scroll."),
         y: Optional[int] = Field(default=None, description="Viewport Y px for click/move/scroll."),
@@ -3040,8 +3459,16 @@ def create_server(
         max_dim: int = Field(
             default=0, ge=0, le=2560, description="Optional max dimension px for post-action screenshot (0=native viewport)."
         ),
+        session_id: str = Field(
+            default="default",
+            description="Target CDP browser session ID (default 'default').",
+        ),
+        agent_id: Optional[str] = Field(
+            default=None,
+            description="Optional agent identifier for task audit logging (defaults to session_id).",
+        ),
     ) -> list[ImageContent | TextContent]:
-        """High-speed zero-interference CDP browser control: pipelined clicks (~0.6 ms), 200-step compound batching (if_exists, wait_and_click, fill_form), <16 ms waits, and ~1 ms local reflexes."""
+        """High-speed zero-interference CDP browser control across one or many parallel sessions with visible desktop multi-cursor projection."""
         return await anyio.to_thread.run_sync(
             rt._browser_act_sync,
             action,
@@ -3072,6 +3499,142 @@ def create_server(
             optional,
             diff_only,
             max_dim,
+            session_id,
+            agent_id,
+        )
+
+    # ---- Multi-Agent Coordination: Cross-Process Resource Locks & Task Audit Ledger ----
+
+    @mcp.tool(structured_output=False)
+    async def resource_lock(
+        action: ResourceLockAction = Field(
+            ...,
+            description="Lease operation: 'acquire', 'renew', 'release', or 'list'.",
+        ),
+        resource: Optional[str] = Field(
+            default=None,
+            description="Resource key e.g. 'foreground', 'hwnd:12345', 'cdp:default', or 'file:C:/path/to/file.py'. Required except for 'list'.",
+        ),
+        agent_id: str = Field(
+            default="default",
+            description="Owner agent identifier holding or requesting the lease (default 'default').",
+        ),
+        ttl_s: float = Field(
+            default=60.0,
+            ge=1.0,
+            le=3600.0,
+            description="Lease time-to-live in seconds before automatic expiry (default 60).",
+        ),
+        wait_ms: int = Field(
+            default=0,
+            ge=0,
+            le=30000,
+            description="Optional max ms to wait if another agent holds the lease (default 0 = immediate conflict response).",
+        ),
+        force: bool = Field(
+            default=False,
+            description="When action='release', allow forcefully releasing another owner's stale lease (default false).",
+        ),
+        metadata: Optional[dict[str, Any]] = Field(
+            default=None,
+            description="Optional JSON context attached to the lease (e.g. {'task': 'edit README'}).",
+        ),
+    ) -> list[TextContent]:
+        """Cross-process SQLite WAL resource lease manager so parallel AI agents never collide on the same file, window, foreground cursor, or browser session."""
+        return await anyio.to_thread.run_sync(
+            rt._resource_lock_sync, action, resource, agent_id, ttl_s, wait_ms, force, metadata
+        )
+
+    @mcp.tool(structured_output=False)
+    async def task_record(
+        action: TaskRecordAction = Field(
+            ...,
+            description="Audit ledger operation: 'start', 'log', 'finish', 'get', 'list', or 'export_html'.",
+        ),
+        task_id: Optional[str] = Field(
+            default=None,
+            description="Task ID (auto-generated on 'start'; defaults to active task for agent_id on 'log'/'finish'/'get'/'export_html').",
+        ),
+        agent_id: str = Field(
+            default="default",
+            description="Agent identifier owning this task (default 'default'; pass 'all' on action='list' to view all agents).",
+        ),
+        goal: Optional[str] = Field(
+            default=None,
+            description="Task goal description (required for action='start').",
+        ),
+        tool_name: Optional[str] = Field(
+            default=None,
+            description="Tool/step name when action='log' (default 'note').",
+        ),
+        summary: Optional[str] = Field(
+            default=None,
+            description="Step summary (for 'log') or final outcome summary (for 'finish').",
+        ),
+        ok: bool = Field(
+            default=True,
+            description="Whether the logged step succeeded (for action='log', default true).",
+        ),
+        elapsed_ms: float = Field(
+            default=0.0,
+            ge=0.0,
+            description="Step duration in ms (for action='log', default 0).",
+        ),
+        target: Optional[str] = Field(
+            default=None,
+            description="Optional target identifier (e.g. file path, URL, hwnd) for action='log'.",
+        ),
+        files_touched: Optional[list[str]] = Field(
+            default=None,
+            description="List of files created/modified during the step or task.",
+        ),
+        verification: Optional[str | list[str]] = Field(
+            default=None,
+            description="Verification proof statement(s) describing how completion was checked (e.g. 'pytest 38/38 passed').",
+        ),
+        cost_usd: Optional[float] = Field(
+            default=None,
+            ge=0.0,
+            description="Optional estimated model cost in USD (for action='finish').",
+        ),
+        tokens: Optional[dict[str, Any] | int] = Field(
+            default=None,
+            description="Optional token usage summary dict or total count (for action='finish').",
+        ),
+        status: Literal["completed", "failed", "cancelled", "partial"] = Field(
+            default="completed",
+            description="Final task status for action='finish' (default 'completed').",
+        ),
+        export_html: bool = Field(
+            default=True,
+            description="Also generate a standalone dark Liquid-Glass HTML proof report on action='finish' (default true).",
+        ),
+        limit: int = Field(
+            default=20,
+            ge=1,
+            le=200,
+            description="Max recent tasks to return on action='list' (default 20).",
+        ),
+    ) -> list[TextContent]:
+        """Persistent per-task audit & proof ledger (JSON + standalone HTML report) tracking goal, steps taken, files touched, cost/tokens, and verification."""
+        return await anyio.to_thread.run_sync(
+            rt._task_record_sync,
+            action,
+            task_id,
+            agent_id,
+            goal,
+            tool_name,
+            summary,
+            ok,
+            elapsed_ms,
+            target,
+            files_touched,
+            verification,
+            cost_usd,
+            tokens,
+            status,
+            export_html,
+            limit,
         )
 
     # ---- Zero-Cursor-Steal Backend 3: Isolated Windows Sandbox / VM / Remote Target ----

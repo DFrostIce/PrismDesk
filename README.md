@@ -33,17 +33,28 @@ PrismDesk gives **any** MCP-compatible AI client (Claude Desktop, Claude Code, C
   <sub><strong>Click-Through Liquid Frosted Glass Screen Overlays (<code>overlay_draw</code>)</strong> — luminous focus frames, highlights, callout arrows, and glass platters rendered directly over any Windows app.</sub>
 </p>
 
+<p align="center">
+  <img src="assets/showcase_batched_approvals.png" alt="PrismDesk v0.2 Batched Multi-Agent Approval Tray" width="460" />
+  <br/>
+  <sub><strong>Batched Multi-Agent Approval Tray (<code>confirm_action</code>)</strong> — when multiple parallel agents request confirmation at once, approvals automatically queue into one frosted glass tray with color-coded agent badges, per-item <strong>Allow / Deny</strong>, and one-click <strong>Allow All / Deny All</strong>.</sub>
+</p>
+
 ## Highlights
 
 - **4-Backend Zero-Interference Routing:** Automatically pick the least intrusive path so your AI can work without hijacking your cursor or window focus:
-  1. **Isolated Background Browser (CDP):** Drives your installed Chrome or Edge in a separate profile with its own independent virtual cursor, push-based live PiP screencast, pipelined clicks (~0.6 ms/click), 200-step compound batches (`if_exists`, `wait_and_click`, `fill_form`, `wait_for`), and ~1 ms local DOM reflexes.
-  2. **Background Native Windows Apps (`bg_screenshot`, `bg_action`):** Captures occluded windows via `PrintWindow(PW_RENDERFULLCONTENT)` and controls them via Windows UI Automation Control Patterns (`invoke`, `set_value`, `toggle`, `select`) + `PostMessageW` (up to 100-step batches) with zero cursor or focus steal.
+  1. **Multi-Session Background Browser Pool (CDP):** Drives your installed Chrome or Edge across one or many parallel isolated profiles (`session_id="agent-1"`, `"agent-2"`, …) with independent virtual cursors, push-based live PiP screencast, pipelined clicks (~0.6 ms/click), 200-step compound batches (`if_exists`, `wait_and_click`, `fill_form`, `wait_for`), and ~1 ms local DOM reflexes. Pass `headless=False` to auto-tile multiple visible browser sessions side-by-side on your desktop with simultaneous color-coded AI cursors and trails!
+  2. **Background Native Windows Apps (`bg_screenshot`, `bg_action`):** Captures occluded windows via `PrintWindow(PW_RENDERFULLCONTENT)` and controls them via Windows UI Automation Control Patterns (`invoke`, `set_value`, `toggle`, `select`) + `PostMessageW` (up to 100-step batches) with zero cursor or focus steal, optional `agent_id` virtual cursor projection, and automatic HWND lock checks.
   3. **Native Windows Child Session / Sandbox / Remote VM (`remote_target`):** Runs a full second Windows desktop on the same PC via Microsoft's Windows Child Sessions API (`WTSEnableChildSessions`) and on-demand SHA-256-verified Devolutions `MsRdpEx`, or routes into a read-only Windows Sandbox (`.wsb`) or remote VM over authenticated Streamable HTTP.
   4. **Live Foreground Desktop:** Warm 60 Hz DXGI Desktop Duplication (with GDI fallback), per-monitor DPI v2 canonical coordinates (mixed resolutions, rotations, negative multi-monitor origins), smart `diff_only` vision cropping, Windows UIA (`inspect_ui`, `click_element`), smooth logarithmic cursor pacing, and 60 Hz `watch_screen` ROI/color reflexes.
+- **Parallel Multi-Agent Coordination & Audit (v0.2):**
+  - **Simultaneous Multi-Cursor Desktop Overlay:** Watch multiple parallel agents act across tiled visible CDP windows or background Win32 windows at once — each agent gets a deterministic color-coded virtual pointer arrow, tapered glowing comet trail, click ripple, and Liquid Glass agent pill (`research-1`, `coder-2`, …) while your real OS mouse stays 100% free.
+  - **Batched Human-in-the-Loop Approval Tray:** Concurrent `confirm_action(..., agent_id=...)` calls from parallel agents automatically merge into a single amber-rimmed glass tray with color-coded agent badges, per-item **Allow / Deny**, and one-click **Allow All / Deny All**.
+  - **Cross-Process Resource Conflict Locks (`resource_lock`):** SQLite WAL lease table (`BEGIN IMMEDIATE`, TTL auto-expiry, optional bounded waiting) preventing parallel agents from silently colliding on `foreground`, `hwnd:<id>`, `cdp:<session_id>`, or `file:<path>`.
+  - **Per-Task Audit & Proof Ledger (`task_record`):** Persistent JSON + self-contained dark Liquid-Glass HTML report (`%LOCALAPPDATA%\PrismDesk\runs\`) capturing each task's goal, step timeline, files touched, verification proof, duration, and optional cost/tokens.
 - **Liquid Frosted Glass Companion UI (PySide6 Qt6 + Tkinter Fallback):**
   - **Bottom-Center Floating Command Bar (`Ctrl+Alt+Space`):** Freely draggable across monitors (position persisted; double-click bar/grip to reset), **Supervised ↔ Hands-Free** toggle, `1x / 2x / 3x` cursor speed capsule, continuous toggle-to-stop offline Windows Speech voice steering (`Mic` — stays on until clicked again so you can steer hands-free without stealing focus), live text steering straight into MCP `user_messages`, PiP toggle, and Stop/Resume pill.
   - **Live Picture-in-Picture (PiP) Viewport:** Real-time 60 Hz preview card showing what the AI is doing inside background CDP tabs, background windows, or a headless Child Session.
-  - **Interactive On-Screen Confirmations (`confirm_action`):** Amber-rimmed glass Allow/Cancel popup with countdown bar and 500 ms `Enter`-key grace guard.
+  - **Interactive On-Screen Confirmations (`confirm_action`):** Amber-rimmed glass Approval Tray with single-card and batched multi-agent modes, countdown bar, and 500 ms `Enter`-key grace guard.
 - **Sub-Millisecond Click-Through Screen Overlay (`overlay_draw`):** Capture-excluded (`WDA_EXCLUDEFROMCAPTURE`) Win32 layered canvas with tight dirty-rect updates (~0.9 ms/frame at 1440p), live glowing AI cursor halo & tapered comet trail, radial click ripples, floating status HUD, and luminous vector/ink annotations (`box`, `rect`, `highlight`, `fill`, `platter`, `arrow`, `line`, `circle`, `arc`, `polyline`, `ink`, `label`).
 - **Defense-in-Depth Safety:**
   - **Supervised (default):** Physical mouse movement or click during an active batch immediately aborts, releases all held inputs (`RELEASE_ALL`), and pauses control.
@@ -149,6 +160,7 @@ Pass `"args": ["--show-bar"]` to show the Floating Command Bar immediately on st
 | `--log-level` | `WARNING` | Stderr logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 
 Additional environment variables:
+- `PRISMDESK_DATA_DIR`: Override persistent data directory for SQLite resource locks (`coordination.db`) and per-task audit records (`runs/*.json`, `runs/*.html`) (default: `%LOCALAPPDATA%\PrismDesk`).
 - `PRISMDESK_CAPTURE_VISIBLE`: Default `--capture-visible` value (e.g., `all`, `none`, `canvas,pip`, `bar,pip`; default: `pip`).
 - `PRISMDESK_UI_BACKEND`: `auto` (default PySide6 Liquid Glass with Tkinter fallback) or `tk` (force Tkinter).
 - `PRISMDESK_UI_STATE_PATH`: Override saved bar/PiP position JSON file path (default: `%LOCALAPPDATA%\PrismDesk\ui_state.json`).
@@ -156,12 +168,13 @@ Additional environment variables:
 
 ---
 
-## MCP Tools (32)
+## MCP Tools (34)
 
 | Category | Tools |
 |---|---|
-| **Zero-Steal Browser (CDP)** | `browser_open`, `browser_screenshot`, `browser_dom`, `browser_act` |
+| **Zero-Steal Browser Pool (CDP)** | `browser_open`, `browser_screenshot`, `browser_dom`, `browser_act` |
 | **Zero-Steal Background Windows** | `bg_screenshot`, `bg_action` |
+| **Multi-Agent Coordination & Audit** | `resource_lock`, `task_record` |
 | **Isolated Desktop / Child Session / VM** | `remote_target` |
 | **Vision & Real-Time Streaming** | `screenshot`, `zoom`, `frame_stream`, `watch_screen` |
 | **Windows UI Automation** | `inspect_ui`, `click_element` |

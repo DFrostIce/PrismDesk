@@ -212,6 +212,19 @@ class AnnotationItem:
 TRAIL_LIFETIME_S = 0.16
 
 
+AGENT_PALETTE: tuple[str, ...] = ("cyan", "green", "purple", "yellow", "pink", "blue")
+
+
+def pick_agent_color(agent_id: str) -> str:
+    """Deterministically map an agent/session ID to a Liquid Glass accent color."""
+    if not agent_id:
+        return "cyan"
+    h = 0
+    for ch in str(agent_id):
+        h = (h * 31 + ord(ch)) & 0xFFFFFFFF
+    return AGENT_PALETTE[h % len(AGENT_PALETTE)]
+
+
 @dataclass
 class ClickRipple:
     px: int
@@ -219,6 +232,7 @@ class ClickRipple:
     button: str
     started_at: float = field(default_factory=time.monotonic)
     duration_s: float = 0.28
+    color: str | None = None
 
 
 @dataclass
@@ -236,6 +250,20 @@ class AICursorState:
     mode: str = "acting"
     ended_at: float | None = None
     fade_s: float = 0.16
+
+
+@dataclass
+class AgentCursorState:
+    agent_id: str
+    px: int
+    py: int
+    color: str = "cyan"
+    label: str = ""
+    active: bool = True
+    updated_at: float = field(default_factory=time.monotonic)
+    ended_at: float | None = None
+    idle_ttl_s: float = 4.0
+    fade_s: float = 0.25
 
 
 @lru_cache(maxsize=16)
@@ -460,8 +488,10 @@ def render_canvas_image(
     now: float,
     cursor_trail: list[CursorTrailPoint] | None = None,
     cursor_state: AICursorState | None = None,
+    agent_cursors: list[AgentCursorState] | None = None,
+    agent_trails: dict[str, list[CursorTrailPoint]] | None = None,
 ) -> Image.Image:
-    """Render all active annotations, ripples, and cursor trail onto a transparent RGBA canvas.
+    """Render all active annotations, ripples, foreground cursor, and multi-agent virtual cursors.
 
     Uses 2x supersampling when static annotations are present for razor-sharp Liquid Glass
     anti-aliasing matching the PySide6 Floating Command Bar and PiP Card, while keeping
@@ -471,6 +501,7 @@ def render_canvas_image(
     img = Image.new("RGBA", (vd.width * s, vd.height * s), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     font = _load_font(13 * s, bold=True)
+    agent_font = _load_font(11 * s, bold=True)
 
     ox, oy = vd.left, vd.top
 
@@ -690,11 +721,15 @@ def render_canvas_image(
         cx, cy = (rip.px - ox) * s, (rip.py - oy) * s
         r = int((10 + 30 * ease) * s)
         alpha = int(215 * (1.0 - t))
-        base = (249, 115, 22) if rip.button == "right" else (56, 189, 248)
+        if rip.color:
+            base = parse_color(rip.color, alpha=255)[:3]
+        else:
+            base = (249, 115, 22) if rip.button == "right" else (56, 189, 248)
+        ice_rip = _mix_ice(base, 0.45)
         draw.ellipse(
             (cx - r, cy - r, cx + r, cy + r),
             fill=(base[0], base[1], base[2], max(0, int(alpha * 0.20))),
-            outline=(125, 211, 252, max(0, alpha)) if rip.button != "right" else (base[0], base[1], base[2], max(0, alpha)),
+            outline=(ice_rip[0], ice_rip[1], ice_rip[2], max(0, alpha)),
             width=max(2, 2 * s),
         )
         r_outer = r + 5 * s
@@ -783,6 +818,107 @@ def render_canvas_image(
                 width=max(2, 2 * s),
             )
 
+    # Multi-Agent Simultaneous Virtual Cursors (color-coded pointers + comet trails + glass pills)
+    if agent_cursors:
+        trails_map = agent_trails or {}
+        for ac in agent_cursors:
+            fade = 1.0
+            if not ac.active and ac.ended_at is not None:
+                fade = max(0.0, 1.0 - (now - ac.ended_at) / max(0.05, ac.fade_s))
+            elif ac.idle_ttl_s > 0:
+                idle_age = now - ac.updated_at
+                if idle_age > ac.idle_ttl_s:
+                    fade = max(0.0, 1.0 - (idle_age - ac.idle_ttl_s) / max(0.1, ac.fade_s))
+            if fade <= 0.02:
+                continue
+
+            ac_rgb = parse_color(ac.color, alpha=255)[:3]
+            ac_ice = _mix_ice(ac_rgb, 0.55)
+
+            # Per-agent tapered comet trail
+            at_pts = [pt for pt in trails_map.get(ac.agent_id, []) if (now - pt.ts) <= TRAIL_LIFETIME_S]
+            if len(at_pts) >= 2:
+                n_a = len(at_pts)
+                for idx in range(n_a - 1):
+                    p0, p1 = at_pts[idx], at_pts[idx + 1]
+                    age_f = max(0.0, 1.0 - (now - p1.ts) / TRAIL_LIFETIME_S)
+                    pos_f = (idx + 1) / float(n_a - 1)
+                    st = (age_f * age_f) * (0.20 + 0.80 * pos_f) * fade
+                    if st <= 0.02:
+                        continue
+                    ax0, ay0 = (p0.px - ox) * s, (p0.py - oy) * s
+                    ax1, ay1 = (p1.px - ox) * s, (p1.py - oy) * s
+                    draw.line(
+                        (ax0, ay0, ax1, ay1),
+                        fill=(ac_rgb[0], ac_rgb[1], ac_rgb[2], int(55 * st)),
+                        width=max(2, int(round((3 + 8 * st) * s))),
+                    )
+                    draw.line(
+                        (ax0, ay0, ax1, ay1),
+                        fill=(ac_rgb[0], ac_rgb[1], ac_rgb[2], int(215 * st)),
+                        width=max(1, int(round((1 + 3.2 * st) * s))),
+                    )
+
+            cx = (ac.px - ox) * s
+            cy = (ac.py - oy) * s
+            # Soft glowing halo around virtual pointer tip
+            draw.ellipse(
+                (cx - 12 * s, cy - 12 * s, cx + 12 * s, cy + 12 * s),
+                fill=(ac_rgb[0], ac_rgb[1], ac_rgb[2], int(42 * fade)),
+                outline=(ac_rgb[0], ac_rgb[1], ac_rgb[2], int(95 * fade)),
+                width=max(1, s),
+            )
+            # Crisp virtual mouse pointer arrow anchored cleanly at (cx, cy)
+            ptr_pts = [
+                (cx, cy),
+                (cx, cy + 17 * s),
+                (cx + 4.5 * s, cy + 13 * s),
+                (cx + 8 * s, cy + 20 * s),
+                (cx + 11 * s, cy + 18.5 * s),
+                (cx + 7.5 * s, cy + 11.5 * s),
+                (cx + 13.5 * s, cy + 11.5 * s),
+            ]
+            # Subtle shadow offset
+            sh_pts = [(int(px_i + 1 * s), int(py_i + 2 * s)) for px_i, py_i in ptr_pts]
+            draw.polygon(sh_pts, fill=(2, 6, 18, int(130 * fade)))
+            int_pts = [(int(px_i), int(py_i)) for px_i, py_i in ptr_pts]
+            draw.polygon(
+                int_pts,
+                fill=(ac_rgb[0], ac_rgb[1], ac_rgb[2], int(242 * fade)),
+                outline=(ac_ice[0], ac_ice[1], ac_ice[2], int(255 * fade)),
+            )
+
+            # Compact Liquid Glass agent pill tucked cleanly below-right of the pointer
+            badge = (ac.label or ac.agent_id).strip()[:22]
+            if badge:
+                bb = draw.textbbox((0, 0), badge, font=agent_font)
+                btw, bth = bb[2] - bb[0], bb[3] - bb[1]
+                bx1 = cx + 14 * s
+                by1 = cy + 15 * s
+                bh_b = max(20 * s, bth + 8 * s)
+                bw_b = btw + 18 * s
+                bx2, by2 = bx1 + bw_b, by1 + bh_b
+                if bx2 < vd.width * s - 2 and by2 < vd.height * s - 2:
+                    _composite_glass_rect(
+                        img,
+                        bx1,
+                        by1,
+                        bx2,
+                        by2,
+                        radius=bh_b // 2,
+                        top_rgba=(24, 34, 50, int(228 * fade)),
+                        bot_rgba=(12, 18, 28, int(240 * fade)),
+                        rim_rgba=(ac_rgb[0], ac_rgb[1], ac_rgb[2], int(165 * fade)),
+                        sheen_top_alpha=int(20 * fade),
+                        rim_w=max(1, s),
+                        ice_rgba=(ac_ice[0], ac_ice[1], ac_ice[2], int(160 * fade)),
+                        shadow_passes=True,
+                        scale=s,
+                    )
+                    tx = bx1 + 9 * s - bb[0]
+                    ty = by1 + (bh_b - bth) // 2 - bb[1]
+                    draw.text((tx, ty), badge, fill=(241, 245, 249, int(250 * fade)), font=agent_font)
+
     if s > 1:
         resample = Image.Resampling.LANCZOS if (vd.width * vd.height) <= 900_000 else Image.Resampling.BILINEAR
         return img.resize((vd.width, vd.height), resample)
@@ -854,6 +990,8 @@ def compute_canvas_bounds(
     ripples: list[ClickRipple],
     cursor_trail: list[CursorTrailPoint],
     cursor_state: AICursorState | None,
+    agent_cursors: list[AgentCursorState] | None = None,
+    agent_trails: dict[str, list[CursorTrailPoint]] | None = None,
 ) -> VirtualDesktop | None:
     """Compute a tight physical bounding box around all active overlay graphics.
 
@@ -919,11 +1057,20 @@ def compute_canvas_bounds(
     for r in ripples:
         _include(r.px - 44, r.py - 44, r.px + 44, r.py + 44)
 
-    for pt in cursor_trail:
+    for pt in (cursor_trail or []):
         _include(pt.px - 22, pt.py - 22, pt.px + 22, pt.py + 22)
 
     if cursor_state is not None:
         _include(cursor_state.px - 36, cursor_state.py - 36, cursor_state.px + 36, cursor_state.py + 36)
+
+    if agent_trails:
+        for pts in agent_trails.values():
+            for pt in pts:
+                _include(pt.px - 20, pt.py - 20, pt.px + 20, pt.py + 20)
+
+    if agent_cursors:
+        for ac in agent_cursors:
+            _include(ac.px - 24, ac.py - 24, ac.px + 220, ac.py + 58)
 
     if max_x <= min_x or max_y <= min_y:
         return None
@@ -972,6 +1119,8 @@ class ScreenOverlay:
         self._ripples: list[ClickRipple] = []
         self._cursor_trail: list[CursorTrailPoint] = []
         self._cursor_state: AICursorState | None = None
+        self._agent_cursors: dict[str, AgentCursorState] = {}
+        self._agent_trails: dict[str, list[CursorTrailPoint]] = {}
 
         self._thread: threading.Thread | None = None
         self._tid: int = 0
@@ -1075,12 +1224,86 @@ class ScreenOverlay:
             self._hud_dirty = True
         self._request_redraw()
 
-    def show_click_ripple(self, physical_x: int, physical_y: int, button: str = "left") -> None:
+    def show_click_ripple(
+        self,
+        physical_x: int,
+        physical_y: int,
+        button: str = "left",
+        color: str | None = None,
+    ) -> None:
         """Spawn a short expanding click ripple at physical (x, y)."""
         if not self.enabled:
             return
         with self._lock:
-            self._ripples.append(ClickRipple(px=physical_x, py=physical_y, button=button))
+            self._ripples.append(
+                ClickRipple(px=physical_x, py=physical_y, button=button, color=color)
+            )
+            self._canvas_dirty = True
+        self._request_redraw()
+
+    def set_agent_cursor(
+        self,
+        agent_id: str,
+        physical_x: int,
+        physical_y: int,
+        color: str | None = None,
+        label: str | None = None,
+        add_trail: bool = True,
+        idle_ttl_s: float = 4.0,
+    ) -> None:
+        """Update an independent virtual cursor for a parallel agent/session on the desktop overlay."""
+        if not self.enabled:
+            return
+        aid = str(agent_id or "agent").strip() or "agent"
+        col = color or pick_agent_color(aid)
+        now = time.monotonic()
+        with self._lock:
+            self._agent_cursors[aid] = AgentCursorState(
+                agent_id=aid,
+                px=int(physical_x),
+                py=int(physical_y),
+                color=col,
+                label=str(label or aid),
+                active=True,
+                updated_at=now,
+                ended_at=None,
+                idle_ttl_s=max(0.5, float(idle_ttl_s)),
+            )
+            if add_trail:
+                tr = self._agent_trails.setdefault(aid, [])
+                if (
+                    not tr
+                    or abs(tr[-1].px - physical_x) >= 4
+                    or abs(tr[-1].py - physical_y) >= 4
+                ):
+                    tr.append(CursorTrailPoint(px=int(physical_x), py=int(physical_y), ts=now))
+                    if len(tr) > 16:
+                        self._agent_trails[aid] = tr[-16:]
+            self._canvas_dirty = True
+        self._request_redraw()
+
+    def end_agent_cursor(self, agent_id: str | None = None, immediate: bool = False) -> None:
+        """Fade out (or clear) one or all parallel agent virtual cursors."""
+        if not self.enabled:
+            return
+        now = time.monotonic()
+        with self._lock:
+            if agent_id is None:
+                if immediate:
+                    self._agent_cursors.clear()
+                    self._agent_trails.clear()
+                else:
+                    for ac in self._agent_cursors.values():
+                        ac.active = False
+                        ac.ended_at = now
+            else:
+                aid = str(agent_id).strip()
+                if immediate:
+                    self._agent_cursors.pop(aid, None)
+                    self._agent_trails.pop(aid, None)
+                elif aid in self._agent_cursors:
+                    self._agent_cursors[aid].active = False
+                    self._agent_cursors[aid].ended_at = now
             self._canvas_dirty = True
         self._request_redraw()
 
@@ -1371,6 +1594,27 @@ class ScreenOverlay:
                     ):
                         self._cursor_state = None
 
+                # Prune expired multi-agent trails & faded agent cursors
+                dead_agents: list[str] = []
+                for aid, ac in self._agent_cursors.items():
+                    self._canvas_dirty = True
+                    if not ac.active and ac.ended_at is not None and (now - ac.ended_at) > ac.fade_s:
+                        dead_agents.append(aid)
+                    elif ac.idle_ttl_s > 0 and (now - ac.updated_at) > (ac.idle_ttl_s + ac.fade_s):
+                        dead_agents.append(aid)
+                for aid in dead_agents:
+                    self._agent_cursors.pop(aid, None)
+                    self._agent_trails.pop(aid, None)
+                for aid in list(self._agent_trails.keys()):
+                    prev_len = len(self._agent_trails[aid])
+                    self._agent_trails[aid] = [
+                        pt for pt in self._agent_trails[aid] if (now - pt.ts) <= TRAIL_LIFETIME_S
+                    ]
+                    if prev_len > 0:
+                        self._canvas_dirty = True
+                    if not self._agent_trails[aid] and aid not in self._agent_cursors:
+                        del self._agent_trails[aid]
+
                 hud_dirty = self._hud_dirty
                 hud_mode = self._hud_mode
                 hud_detail = self._hud_detail
@@ -1392,6 +1636,22 @@ class ScreenOverlay:
                     if self._cursor_state is not None
                     else None
                 )
+                a_cursors = [
+                    AgentCursorState(
+                        agent_id=ac.agent_id,
+                        px=ac.px,
+                        py=ac.py,
+                        color=ac.color,
+                        label=ac.label,
+                        active=ac.active,
+                        updated_at=ac.updated_at,
+                        ended_at=ac.ended_at,
+                        idle_ttl_s=ac.idle_ttl_s,
+                        fade_s=ac.fade_s,
+                    )
+                    for ac in self._agent_cursors.values()
+                ]
+                a_trails = {aid: list(pts) for aid, pts in self._agent_trails.items()}
                 self._canvas_dirty = False
 
             if hud_dirty and self._hud_hwnd:
@@ -1408,16 +1668,31 @@ class ScreenOverlay:
                     user32.ShowWindow(wt.HWND(self._hud_hwnd), SW_SHOWNOACTIVATE)
 
             if canvas_dirty and self._canvas_hwnd:
-                if not anns and not rips and not trail and c_state is None:
+                if not anns and not rips and not trail and c_state is None and not a_cursors:
                     user32.ShowWindow(wt.HWND(self._canvas_hwnd), SW_HIDE)
                 else:
                     vd = get_virtual_desktop()
-                    bounds = compute_canvas_bounds(vd, anns, rips, trail, c_state)
+                    bounds = compute_canvas_bounds(
+                        vd,
+                        anns,
+                        rips,
+                        trail,
+                        c_state,
+                        agent_cursors=a_cursors,
+                        agent_trails=a_trails,
+                    )
                     if bounds is None:
                         user32.ShowWindow(wt.HWND(self._canvas_hwnd), SW_HIDE)
                     else:
                         canvas_img = render_canvas_image(
-                            bounds, anns, rips, now, cursor_trail=trail, cursor_state=c_state
+                            bounds,
+                            anns,
+                            rips,
+                            now,
+                            cursor_trail=trail,
+                            cursor_state=c_state,
+                            agent_cursors=a_cursors,
+                            agent_trails=a_trails,
                         )
                         self._present_rgba(self._canvas_hwnd, bounds.left, bounds.top, canvas_img)
                         user32.ShowWindow(wt.HWND(self._canvas_hwnd), SW_SHOWNOACTIVATE)

@@ -119,6 +119,8 @@ async def test_mcp_tool_registration_and_core_flows():
             "browser_screenshot",
             "browser_dom",
             "browser_act",
+            "resource_lock",
+            "task_record",
             "remote_target",
         }
         assert names == expected

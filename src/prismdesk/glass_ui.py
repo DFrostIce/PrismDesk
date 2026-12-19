@@ -152,16 +152,19 @@ def run_glass_qt_session(controller: Any) -> None:
     )
     from PySide6.QtWidgets import (
         QApplication,
+        QFrame,
         QHBoxLayout,
         QLabel,
         QLineEdit,
         QPushButton,
+        QScrollArea,
         QSizePolicy,
         QVBoxLayout,
         QWidget,
     )
 
     from .control_bar import ContinuousVoiceDictation
+    from .overlay import parse_color, pick_agent_color
 
     app = QApplication.instance()
     if app is None:
@@ -1282,59 +1285,233 @@ def run_glass_qt_session(controller: Any) -> None:
             p.setBrush(QBrush(QColor(56, 189, 248, 255)))
             p.drawEllipse(QPointF(dx, dy), 3.3, 3.3)
 
-    # ---- Window 3: Amber-Rimmed Frosted Confirm Dialog ----
+    # ---- Window 3: Unified Batched Approval Tray (Single-Card & Multi-Agent Queue) ----
 
-    class GlassConfirmDialog(QWidget):
-        def __init__(self, req: dict[str, Any]):
-            super().__init__(
-                None,
-                Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool,
+    class _ApprovalItemCard(QFrame):
+        """Compact frosted approval card for one pending agent request inside GlassApprovalTray."""
+
+        def __init__(self, entry: dict[str, Any], on_decide, compact: bool = False):
+            super().__init__()
+            self.entry = entry
+            self._on_decide = on_decide
+            self._compact = compact
+            self.setObjectName("ApprovalItemCard")
+            self.setStyleSheet(
+                """
+                QFrame#ApprovalItemCard {
+                    background: rgba(15, 23, 42, 165);
+                    border: 1px solid rgba(255, 255, 255, 34);
+                    border-radius: 14px;
+                }
+                """
             )
-            self.setAttribute(Qt.WA_TranslucentBackground, True)
-            self._req = req
-            self._done = False
-            self._margin = 18
-            self._hwnd = 0
-            self._created_at = time.monotonic()
-            self._total_s = max(1.0, req["timeout_ms"] / 1000.0)
-            self._deadline = self._created_at + self._total_s
-            self._progress = 1.0
 
-            outer = QVBoxLayout(self)
-            outer.setContentsMargins(self._margin + 22, self._margin + 18, self._margin + 22, self._margin + 18)
-            outer.setSpacing(10)
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(14, 10, 14, 10)
+            lay.setSpacing(6)
 
-            title_lbl = QLabel(_soft_wrap_long_tokens(f"Confirm Action — {req['title']}", chunk=28))
+            top = QHBoxLayout()
+            top.setSpacing(8)
+            top.setContentsMargins(0, 0, 0, 0)
+
+            agent_id = entry.get("agent_id")
+            if agent_id:
+                r, g, b, _ = parse_color(pick_agent_color(str(agent_id)))
+                badge = QLabel(str(agent_id)[:22])
+                badge.setStyleSheet(
+                    f"""
+                    QLabel {{
+                        background: rgba({r}, {g}, {b}, 46);
+                        color: rgb({min(255, r + 60)}, {min(255, g + 60)}, {min(255, b + 60)});
+                        border: 1px solid rgba({r}, {g}, {b}, 180);
+                        border-radius: 9px;
+                        padding: 2px 8px;
+                        font-family: "Segoe UI Variable Text", "Segoe UI";
+                        font-size: 10px;
+                        font-weight: 700;
+                    }}
+                    """
+                )
+                top.addWidget(badge, 0)
+
+            title_lbl = QLabel(_soft_wrap_long_tokens(str(entry["req"].get("title") or "Action"), chunk=28))
             title_lbl.setWordWrap(True)
-            title_lbl.setAlignment(Qt.AlignCenter)
             title_lbl.setStyleSheet(
                 """
                 QLabel {
                     color: #f8fafc;
                     font-family: "Segoe UI Variable Display", "Segoe UI";
-                    font-size: 16px;
+                    font-size: 13px;
                     font-weight: 700;
                     background: transparent;
                 }
                 """
             )
-            outer.addWidget(title_lbl)
+            top.addWidget(title_lbl, 1)
 
-            desc_lbl = QLabel(_soft_wrap_long_tokens(str(req["description"]), chunk=36))
+            self.timer_lbl = QLabel("")
+            self.timer_lbl.setStyleSheet(
+                'QLabel { color: #fbbf24; font-family: "Segoe UI Variable Text", "Segoe UI"; font-size: 10px; font-weight: 600; background: transparent; }'
+            )
+            top.addWidget(self.timer_lbl, 0)
+            lay.addLayout(top)
+
+            desc_lbl = QLabel(_soft_wrap_long_tokens(str(entry["req"].get("description") or ""), chunk=38))
             desc_lbl.setWordWrap(True)
-            desc_lbl.setAlignment(Qt.AlignCenter)
             desc_lbl.setStyleSheet(
                 """
                 QLabel {
                     color: #cbd5e1;
                     font-family: "Segoe UI Variable Text", "Segoe UI";
-                    font-size: 12px;
+                    font-size: 11.5px;
                     background: transparent;
                 }
                 """
             )
-            outer.addWidget(desc_lbl)
+            lay.addWidget(desc_lbl)
 
+            if compact:
+                btn_row = QHBoxLayout()
+                btn_row.setSpacing(8)
+                btn_row.setContentsMargins(0, 2, 0, 0)
+                btn_row.addStretch(1)
+
+                allow_btn = QPushButton("Allow")
+                allow_btn.setCursor(Qt.PointingHandCursor)
+                allow_btn.setFixedHeight(28)
+                allow_btn.setMinimumWidth(78)
+                allow_btn.clicked.connect(lambda: self._on_decide(entry, True, "user_clicked_allow"))
+                allow_btn.setStyleSheet(
+                    """
+                    QPushButton {
+                        background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #4ade80, stop:1 #16a34a);
+                        color: #052e16;
+                        border: 1px solid rgba(187, 247, 208, 210);
+                        border-radius: 14px;
+                        padding: 0 12px;
+                        font-family: "Segoe UI Variable Text", "Segoe UI";
+                        font-size: 11.5px;
+                        font-weight: 700;
+                    }
+                    QPushButton:hover {
+                        background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #86efac, stop:1 #22c55e);
+                    }
+                    """
+                )
+                btn_row.addWidget(allow_btn)
+
+                deny_btn = QPushButton("Deny")
+                deny_btn.setCursor(Qt.PointingHandCursor)
+                deny_btn.setFixedHeight(28)
+                deny_btn.setMinimumWidth(72)
+                deny_btn.clicked.connect(lambda: self._on_decide(entry, False, "user_clicked_cancel"))
+                deny_btn.setStyleSheet(
+                    """
+                    QPushButton {
+                        background: rgba(255, 255, 255, 22);
+                        color: #f1f5f9;
+                        border: 1px solid rgba(255, 255, 255, 60);
+                        border-radius: 14px;
+                        padding: 0 12px;
+                        font-family: "Segoe UI Variable Text", "Segoe UI";
+                        font-size: 11.5px;
+                        font-weight: 600;
+                    }
+                    QPushButton:hover {
+                        background: rgba(248, 113, 113, 60);
+                        border-color: rgba(248, 113, 113, 170);
+                    }
+                    """
+                )
+                btn_row.addWidget(deny_btn)
+                lay.addLayout(btn_row)
+
+        def update_remaining(self, rem: float) -> None:
+            self.timer_lbl.setText(f"{max(0.0, rem):.1f}s")
+
+    class GlassApprovalTray(QWidget):
+        """Unified amber-rimmed Liquid Glass confirmation tray supporting both single and batched parallel approvals."""
+
+        def __init__(self):
+            super().__init__(
+                None,
+                Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool,
+            )
+            self.setAttribute(Qt.WA_TranslucentBackground, True)
+            self._margin = 18
+            self._hwnd = 0
+            self._entries: list[dict[str, Any]] = []
+            self._cards: dict[int, _ApprovalItemCard] = {}
+            self._progress = 1.0
+            self._drag_offset: QPoint | None = None
+            self._user_moved = False
+
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(self._margin + 20, self._margin + 16, self._margin + 20, self._margin + 18)
+            outer.setSpacing(10)
+
+            # Header row
+            hdr = QHBoxLayout()
+            hdr.setSpacing(8)
+            self.hdr_title = QLabel("Confirm Action")
+            self.hdr_title.setStyleSheet(
+                """
+                QLabel {
+                    color: #f8fafc;
+                    font-family: "Segoe UI Variable Display", "Segoe UI";
+                    font-size: 15px;
+                    font-weight: 700;
+                    background: transparent;
+                }
+                """
+            )
+            hdr.addWidget(self.hdr_title, 1)
+
+            self.count_badge = QLabel("")
+            self.count_badge.setStyleSheet(
+                """
+                QLabel {
+                    background: rgba(245, 158, 11, 52);
+                    color: #fde68a;
+                    border: 1px solid rgba(251, 191, 36, 170);
+                    border-radius: 10px;
+                    padding: 2px 9px;
+                    font-family: "Segoe UI Variable Text", "Segoe UI";
+                    font-size: 11px;
+                    font-weight: 700;
+                }
+                """
+            )
+            self.count_badge.hide()
+            hdr.addWidget(self.count_badge, 0)
+            outer.addLayout(hdr)
+
+            # Scrollable cards stack
+            self.scroll = QScrollArea()
+            self.scroll.setWidgetResizable(True)
+            self.scroll.setFrameShape(QFrame.NoFrame)
+            self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            self.scroll.setStyleSheet(
+                """
+                QScrollArea { background: transparent; border: none; }
+                QScrollArea > QWidget > QWidget { background: transparent; }
+                QScrollBar:vertical {
+                    background: rgba(15, 23, 42, 80); width: 6px; border-radius: 3px;
+                }
+                QScrollBar::handle:vertical {
+                    background: rgba(148, 163, 184, 110); border-radius: 3px; min-height: 24px;
+                }
+                QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+                """
+            )
+            self._list_host = QWidget()
+            self._list_layout = QVBoxLayout(self._list_host)
+            self._list_layout.setContentsMargins(0, 0, 2, 0)
+            self._list_layout.setSpacing(8)
+            self.scroll.setWidget(self._list_host)
+            outer.addWidget(self.scroll)
+
+            # Footer primary / batch buttons
             self.countdown_lbl = QLabel("")
             self.countdown_lbl.setAlignment(Qt.AlignCenter)
             self.countdown_lbl.setStyleSheet(
@@ -1343,23 +1520,23 @@ def run_glass_qt_session(controller: Any) -> None:
             outer.addWidget(self.countdown_lbl)
 
             btn_row = QHBoxLayout()
-            btn_row.setSpacing(12)
-            btn_row.setContentsMargins(6, 4, 6, 0)
+            btn_row.setSpacing(10)
+            btn_row.setContentsMargins(2, 2, 2, 0)
 
-            allow_btn = QPushButton("Allow (Enter)")
-            allow_btn.setCursor(Qt.PointingHandCursor)
-            allow_btn.setFixedHeight(38)
-            allow_btn.clicked.connect(lambda: self._finish(True, "user_clicked_allow"))
-            allow_btn.setStyleSheet(
+            self.primary_allow_btn = QPushButton("Allow (Enter)")
+            self.primary_allow_btn.setCursor(Qt.PointingHandCursor)
+            self.primary_allow_btn.setFixedHeight(36)
+            self.primary_allow_btn.clicked.connect(self._on_primary_allow)
+            self.primary_allow_btn.setStyleSheet(
                 """
                 QPushButton {
                     background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #4ade80, stop:1 #16a34a);
                     color: #052e16;
                     border: 1px solid rgba(187, 247, 208, 210);
-                    border-radius: 19px;
-                    padding: 0 12px;
+                    border-radius: 18px;
+                    padding: 0 14px;
                     font-family: "Segoe UI Variable Text", "Segoe UI";
-                    font-size: 13px;
+                    font-size: 12.5px;
                     font-weight: 700;
                 }
                 QPushButton:hover {
@@ -1367,22 +1544,22 @@ def run_glass_qt_session(controller: Any) -> None:
                 }
                 """
             )
-            btn_row.addWidget(allow_btn, 1)
+            btn_row.addWidget(self.primary_allow_btn, 1)
 
-            cancel_btn = QPushButton("Cancel (Esc)")
-            cancel_btn.setCursor(Qt.PointingHandCursor)
-            cancel_btn.setFixedHeight(38)
-            cancel_btn.clicked.connect(lambda: self._finish(False, "user_clicked_cancel"))
-            cancel_btn.setStyleSheet(
+            self.primary_deny_btn = QPushButton("Cancel (Esc)")
+            self.primary_deny_btn.setCursor(Qt.PointingHandCursor)
+            self.primary_deny_btn.setFixedHeight(36)
+            self.primary_deny_btn.clicked.connect(self._on_primary_deny)
+            self.primary_deny_btn.setStyleSheet(
                 """
                 QPushButton {
                     background: rgba(255, 255, 255, 24);
                     color: #f1f5f9;
                     border: 1px solid rgba(255, 255, 255, 65);
-                    border-radius: 19px;
-                    padding: 0 12px;
+                    border-radius: 18px;
+                    padding: 0 14px;
                     font-family: "Segoe UI Variable Text", "Segoe UI";
-                    font-size: 13px;
+                    font-size: 12.5px;
                     font-weight: 600;
                 }
                 QPushButton:hover {
@@ -1390,32 +1567,35 @@ def run_glass_qt_session(controller: Any) -> None:
                 }
                 """
             )
-            btn_row.addWidget(cancel_btn, 1)
-
+            btn_row.addWidget(self.primary_deny_btn, 1)
             outer.addLayout(btn_row)
-            self.setFixedWidth(430)
-            self.adjustSize()
-
-            # Position near target (px, py) clamped onto primary monitor
-            mons = list_monitors()
-            pm = mons[0]
-            dpr = max(1.0, float(self.devicePixelRatioF()))
-            px, py = req.get("px"), req.get("py")
-            if px is None or py is None:
-                dx = int(pm.left / dpr + (pm.width / dpr - self.width()) / 2.0)
-                dy = int(pm.top / dpr + (pm.height / dpr - self.height()) / 2.0)
-            else:
-                dx = max(int(pm.left / dpr + 12), min(int(pm.right / dpr - self.width() - 12), int(px / dpr + 18)))
-                dy = max(int(pm.top / dpr + 12), min(int(pm.bottom / dpr - self.height() - 12), int(py / dpr + 18)))
-            self.move(dx, dy)
 
             self._timer = QTimer(self)
             self._timer.timeout.connect(self._tick)
-            self._timer.start(40)
-            self._tick()
 
-        def show_dialog(self) -> None:
-            self._created_at = time.monotonic()
+        def add_request(self, req: dict[str, Any]) -> None:
+            now = time.monotonic()
+            total_s = max(1.0, float(req.get("timeout_ms", 15000)) / 1000.0)
+            entry = {
+                "uid": id(req),
+                "req": req,
+                "agent_id": req.get("agent_id"),
+                "created_at": now,
+                "total_s": total_s,
+                "deadline": now + total_s,
+                "done": False,
+            }
+            self._entries.append(entry)
+            was_visible = self.isVisible()
+            self._rebuild_ui(anchor_px=req.get("px"), anchor_py=req.get("py"), reposition=not was_visible)
+            if not self._timer.isActive():
+                self._timer.start(40)
+            if not was_visible:
+                self._show_tray()
+            else:
+                self.raise_()
+
+        def _show_tray(self) -> None:
             self.show()
             self.raise_()
             self.activateWindow()
@@ -1429,43 +1609,190 @@ def run_glass_qt_session(controller: Any) -> None:
                 if hasattr(controller, "_on_hwnds_changed") and controller._on_hwnds_changed:
                     controller._on_hwnds_changed(set(controller._hwnds))
 
-        def _tick(self) -> None:
-            if self._done:
-                return
-            rem = self._deadline - time.monotonic()
-            if rem <= 0:
-                self._finish(False, "timeout")
-                return
-            self._progress = max(0.0, min(1.0, rem / self._total_s))
-            self.countdown_lbl.setText(f"Auto-cancels in {rem:.1f}s")
-            self.update()
-
-        def _finish(self, approved: bool, reason: str) -> None:
-            if self._done:
-                return
-            self._done = True
+        def _hide_tray(self) -> None:
             self._timer.stop()
-            try:
-                active_dialogs.remove(self)
-            except ValueError:
-                pass
-            self._req["holder"]["approved"] = approved
-            self._req["holder"]["reason"] = reason
+            self._user_moved = False
+            self.hide()
             if self._hwnd:
                 controller._hwnds.discard(self._hwnd)
                 if hasattr(controller, "_on_hwnds_changed") and controller._on_hwnds_changed:
                     controller._on_hwnds_changed(set(controller._hwnds))
-            self.close()
-            self.deleteLater()
-            self._req["done"].set()
+
+        def _rebuild_ui(
+            self,
+            anchor_px: int | None = None,
+            anchor_py: int | None = None,
+            reposition: bool = False,
+        ) -> None:
+            # Clear existing cards
+            while self._list_layout.count():
+                item = self._list_layout.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.setParent(None)
+                    w.deleteLater()
+            self._cards.clear()
+
+            n = len(self._entries)
+            if n == 0:
+                self._hide_tray()
+                return
+
+            batched = n > 1
+            if batched:
+                self.hdr_title.setText("Batched Approvals")
+                self.count_badge.setText(f"{n} pending")
+                self.count_badge.show()
+                self.primary_allow_btn.setText(f"Allow All ({n})")
+                self.primary_deny_btn.setText("Deny All")
+                tray_w = 500
+            else:
+                self.hdr_title.setText("Confirm Action")
+                self.count_badge.hide()
+                self.primary_allow_btn.setText("Allow (Enter)")
+                self.primary_deny_btn.setText("Cancel (Esc)")
+                tray_w = 440
+            self.setFixedWidth(tray_w)
+
+            inner_w = tray_w - 2 * (self._margin + 20) - 10
+            total_card_h = 0
+            for idx, entry in enumerate(self._entries):
+                card = _ApprovalItemCard(entry, self._resolve_one, compact=batched)
+                card.setMaximumWidth(inner_w)
+                card.resize(inner_w, 10)
+                if card.layout() is not None:
+                    card.layout().activate()
+                ch = max(72, card.sizeHint().height(), card.heightForWidth(inner_w))
+                card.setMinimumHeight(ch)
+                self._cards[entry["uid"]] = card
+                self._list_layout.addWidget(card)
+                total_card_h += ch + (8 if idx > 0 else 0)
+
+            self._list_layout.activate()
+            self._list_host.adjustSize()
+            content_h = max(total_card_h + 6, self._list_host.sizeHint().height())
+            max_scroll_h = 440 if batched else 240
+            self.scroll.setFixedHeight(min(max_scroll_h, max(82, content_h + 4)))
+            self.adjustSize()
+
+            if reposition and not self._user_moved:
+                mons = list_monitors()
+                pm = mons[0]
+                dpr = max(1.0, float(self.devicePixelRatioF()))
+                if anchor_px is None or anchor_py is None or batched:
+                    dx = int(pm.left / dpr + (pm.width / dpr - self.width()) / 2.0)
+                    dy = int(pm.top / dpr + (pm.height / dpr - self.height()) / 2.0)
+                else:
+                    dx = max(
+                        int(pm.left / dpr + 12),
+                        min(int(pm.right / dpr - self.width() - 12), int(anchor_px / dpr + 18)),
+                    )
+                    dy = max(
+                        int(pm.top / dpr + 12),
+                        min(int(pm.bottom / dpr - self.height() - 12), int(anchor_py / dpr + 18)),
+                    )
+                self.move(dx, dy)
+            self._tick()
+
+        def _resolve_one(self, entry: dict[str, Any], approved: bool, reason: str) -> None:
+            if entry["done"]:
+                return
+            entry["done"] = True
+            req = entry["req"]
+            req["holder"]["approved"] = approved
+            req["holder"]["reason"] = reason
+            req["done"].set()
+            self._entries = [e for e in self._entries if not e["done"]]
+            self._rebuild_ui(reposition=False)
+
+        def _on_primary_allow(self) -> None:
+            if len(self._entries) > 1:
+                self.resolve_all(True, "user_clicked_allow_all")
+            elif self._entries:
+                self._resolve_one(self._entries[0], True, "user_clicked_allow")
+
+        def _on_primary_deny(self) -> None:
+            if len(self._entries) > 1:
+                self.resolve_all(False, "user_clicked_deny_all")
+            elif self._entries:
+                self._resolve_one(self._entries[0], False, "user_clicked_cancel")
+
+        def resolve_all(self, approved: bool, reason: str) -> None:
+            items = list(self._entries)
+            self._entries.clear()
+            for entry in items:
+                if not entry["done"]:
+                    entry["done"] = True
+                    entry["req"]["holder"]["approved"] = approved
+                    entry["req"]["holder"]["reason"] = reason
+                    entry["req"]["done"].set()
+            self._rebuild_ui(reposition=False)
+
+        def _tick(self) -> None:
+            if not self._entries:
+                return
+            now = time.monotonic()
+            expired: list[dict[str, Any]] = []
+            min_rem = 9999.0
+            min_prog = 1.0
+            for entry in self._entries:
+                rem = entry["deadline"] - now
+                if rem <= 0:
+                    expired.append(entry)
+                    continue
+                min_rem = min(min_rem, rem)
+                min_prog = min(min_prog, max(0.0, min(1.0, rem / entry["total_s"])))
+                card = self._cards.get(entry["uid"])
+                if card is not None:
+                    card.update_remaining(rem)
+            if expired:
+                for entry in expired:
+                    if not entry["done"]:
+                        entry["done"] = True
+                        entry["req"]["holder"]["approved"] = False
+                        entry["req"]["holder"]["reason"] = "timeout"
+                        entry["req"]["done"].set()
+                self._entries = [e for e in self._entries if not e["done"]]
+                self._rebuild_ui(reposition=False)
+                return
+            self._progress = min_prog
+            if len(self._entries) == 1:
+                self.countdown_lbl.setText(f"Auto-cancels in {min_rem:.1f}s")
+            else:
+                self.countdown_lbl.setText(f"Next timeout in {min_rem:.1f}s · Click individual items or batch below")
+            self.update()
 
         def keyPressEvent(self, ev):
+            if not self._entries:
+                return
             if ev.key() in (Qt.Key_Return, Qt.Key_Enter):
-                # 500 ms grace delay prevents accidental Enter-approval while typing
-                if (time.monotonic() - self._created_at) >= 0.5:
-                    self._finish(True, "user_pressed_enter")
+                # 500 ms grace delay on newest entry prevents accidental Enter-approval while typing
+                newest = max(e["created_at"] for e in self._entries)
+                if (time.monotonic() - newest) >= 0.5:
+                    if len(self._entries) == 1:
+                        self._resolve_one(self._entries[0], True, "user_pressed_enter")
+                    else:
+                        self.resolve_all(True, "user_pressed_enter_all")
             elif ev.key() == Qt.Key_Escape:
-                self._finish(False, "user_pressed_escape")
+                if len(self._entries) == 1:
+                    self._resolve_one(self._entries[0], False, "user_pressed_escape")
+                else:
+                    self.resolve_all(False, "user_pressed_escape_all")
+
+        def mousePressEvent(self, ev):
+            if ev.button() == Qt.LeftButton:
+                self._drag_offset = ev.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                self.setCursor(Qt.ClosedHandCursor)
+
+        def mouseMoveEvent(self, ev):
+            if self._drag_offset is not None and (ev.buttons() & Qt.LeftButton):
+                self._user_moved = True
+                self.move(ev.globalPosition().toPoint() - self._drag_offset)
+
+        def mouseReleaseEvent(self, _ev):
+            if self._drag_offset is not None:
+                self._drag_offset = None
+                self.unsetCursor()
 
         def paintEvent(self, _ev):
             p = QPainter(self)
@@ -1490,7 +1817,7 @@ def run_glass_qt_session(controller: Any) -> None:
     bar.position_initial()
     pip = GlassPiPWindow()
     pip.position_initial(avoid_rect=bar.geometry())
-    active_dialogs: list[GlassConfirmDialog] = []
+    approval_tray = GlassApprovalTray()
 
     bar_hwnd = int(bar.winId())
     pip_hwnd = int(pip.winId())
@@ -1518,8 +1845,7 @@ def run_glass_qt_session(controller: Any) -> None:
                 cmd, payload = controller._queue.get_nowait()
                 if cmd == "quit":
                     bar.stop_mic()
-                    for d in list(active_dialogs):
-                        d._finish(False, "shutdown")
+                    approval_tray.resolve_all(False, "shutdown")
                     pip.hide()
                     bar.hide()
                     app.quit()
@@ -1558,9 +1884,8 @@ def run_glass_qt_session(controller: Any) -> None:
                         _set_capture_excluded(bar_hwnd, ex_bar)
                     if pip_hwnd:
                         _set_capture_excluded(pip_hwnd, ex_pip)
-                    for d in list(active_dialogs):
-                        if d._hwnd:
-                            _set_capture_excluded(d._hwnd, ex_bar)
+                    if approval_tray._hwnd:
+                        _set_capture_excluded(approval_tray._hwnd, ex_bar)
                 elif cmd == "pip_update":
                     src = str(payload.get("source_label") or "LIVE BACKGROUND").upper()
                     act_txt = str(payload.get("action_text") or "").strip()
@@ -1589,9 +1914,7 @@ def run_glass_qt_session(controller: Any) -> None:
                     }.get(st, "#94a3b8")
                     bar.set_status_line(txt, col)
                 elif cmd == "confirm":
-                    dlg = GlassConfirmDialog(payload)
-                    active_dialogs.append(dlg)
-                    dlg.show_dialog()
+                    approval_tray.add_request(payload)
                 elif cmd == "mic_ready":
                     bar.mic_btn.set_listening(True)
                     bar.set_status_line(
@@ -1657,8 +1980,11 @@ def run_glass_qt_session(controller: Any) -> None:
         bar.stop_mic()
         timer.stop()
         try:
+            approval_tray.resolve_all(False, "shutdown")
+            approval_tray.close()
             pip.close()
             bar.close()
+            approval_tray.deleteLater()
             pip.deleteLater()
             bar.deleteLater()
             app.processEvents()
@@ -1853,6 +2179,7 @@ def run_glass_subprocess_bridge(controller: Any) -> None:
                             "id": cid,
                             "title": payload["title"],
                             "description": payload["description"],
+                            "agent_id": payload.get("agent_id"),
                             "px": payload.get("px"),
                             "py": payload.get("py"),
                             "timeout_ms": int(payload["timeout_ms"]),
@@ -2053,6 +2380,7 @@ def _run_subprocess_main() -> None:
                             {
                                 "title": msg.get("title", ""),
                                 "description": msg.get("description", ""),
+                                "agent_id": msg.get("agent_id"),
                                 "px": msg.get("px"),
                                 "py": msg.get("py"),
                                 "timeout_ms": int(msg.get("timeout_ms", 15000)),
@@ -2065,11 +2393,11 @@ def _run_subprocess_main() -> None:
             proxy._queue.put(("quit", None))
 
     def _notify_ready() -> None:
-        if proxy._ready.wait(timeout=5.0):
+        if proxy._ready.wait(timeout=12.0):
             _send({"event": "ready", "hwnds": sorted(proxy._hwnds)})
 
-    threading.Thread(target=_stdin_pump, daemon=True).start()
     threading.Thread(target=_notify_ready, daemon=True).start()
+    threading.Thread(target=_stdin_pump, daemon=True).start()
     run_glass_qt_session(proxy)
 
 

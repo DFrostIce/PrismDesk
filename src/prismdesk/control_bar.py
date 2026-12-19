@@ -526,7 +526,7 @@ class FloatingCommandBar:
             target=self._ui_loop, name="prismdesk-control-bar", daemon=True
         )
         self._thread.start()
-        self._ready.wait(timeout=2.5)
+        self._ready.wait(timeout=6.0)
         return self._running
 
     def stop(self) -> None:
@@ -597,8 +597,9 @@ class FloatingCommandBar:
         physical_x: int | None = None,
         physical_y: int | None = None,
         timeout_ms: int = 15000,
+        agent_id: str | None = None,
     ) -> dict[str, Any]:
-        """Display an interactive Allow/Cancel popup and block until resolved or timed out."""
+        """Display an interactive Allow/Cancel popup (or batched approval tray) and block until resolved."""
         t0 = time.perf_counter()
         if not self._running:
             if not self.start():
@@ -617,6 +618,7 @@ class FloatingCommandBar:
                 {
                     "title": title,
                     "description": description,
+                    "agent_id": (agent_id or "").strip() or None,
                     "px": physical_x,
                     "py": physical_y,
                     "timeout_ms": max(1000, int(timeout_ms)),
@@ -1235,9 +1237,10 @@ class FloatingCommandBar:
             frame = tk.Frame(dlg, bg="#0f172a", padx=14, pady=12)
             frame.pack(fill="both", expand=True, padx=2, pady=2)
 
+            agent_tag = f"[{req['agent_id']}] " if req.get("agent_id") else ""
             tk.Label(
                 frame,
-                text=f"CONFIRM ACTION — {req['title']}",
+                text=f"CONFIRM ACTION — {agent_tag}{req['title']}",
                 bg="#0f172a",
                 fg="#fbbf24",
                 font=("Segoe UI", 10, "bold"),
