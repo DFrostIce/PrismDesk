@@ -348,3 +348,76 @@ def test_glass_ui_subprocess_starts_without_stdin_deadlock():
     finally:
         bar.stop()
 
+
+def test_lease_contention_and_wait_auto_logged_to_task_record(tmp_path, monkeypatch):
+    """Lease bounces and waited acquisitions auto-log into the active task_record JSON + HTML receipt."""
+    monkeypatch.setenv("PRISMDESK_DATA_DIR", str(tmp_path / "pd_contention"))
+    rt = PrismDeskRuntime(
+        enable_overlay=False,
+        enable_hooks=False,
+        enable_control_bar=False,
+        dry_run=True,
+        mode="hands_free",
+    )
+    try:
+        # Agent-2 starts an audited task
+        st = json.loads(
+            rt._task_record_sync(
+                action="start", task_id=None, agent_id="agent-2",
+                goal="Edit shared config safely", tool_name=None, summary=None,
+                ok=True, elapsed_ms=0.0, target=None, files_touched=None,
+                verification=None, cost_usd=None, tokens=None,
+                status="completed", export_html=True, limit=20,
+            )[0].text
+        )
+        tid = st["task_id"]
+
+        # Agent-1 locks shared file first
+        a1 = json.loads(rt._resource_lock_sync("acquire", "file:shared.json", "agent-1", 30.0, 0, False, None)[0].text)
+        assert a1["ok"] is True
+
+        # Agent-2 tries immediately -> bounced and auto-logged!
+        a2_bounce = json.loads(rt._resource_lock_sync("acquire", "file:shared.json", "agent-2", 30.0, 0, False, None)[0].text)
+        assert a2_bounce["ok"] is False and a2_bounce["reason"] == "resource_locked"
+
+        # Agent-2 retries with wait_ms while Agent-1 releases shortly after -> waited and auto-logged!
+        def _release():
+            time.sleep(0.12)
+            rt._resource_lock_sync("release", "file:shared.json", "agent-1", 30.0, 0, False, None)
+
+        t = threading.Thread(target=_release)
+        t.start()
+        a2_wait = json.loads(rt._resource_lock_sync("acquire", "file:shared.json", "agent-2", 30.0, 1200, False, None)[0].text)
+        t.join()
+        assert a2_wait["ok"] is True
+        assert a2_wait.get("contended_with") == "agent-1"
+        assert float(a2_wait.get("waited_ms", 0.0)) >= 50.0
+
+        # Finish task and inspect both JSON record and HTML receipt
+        fin = json.loads(
+            rt._task_record_sync(
+                action="finish", task_id=tid, agent_id="agent-2",
+                goal=None, tool_name=None, summary="Handled contention cleanly",
+                ok=True, elapsed_ms=0.0, target=None, files_touched=["shared.json"],
+                verification="Verified lock handoff", cost_usd=None, tokens=None,
+                status="completed", export_html=True, limit=20,
+            )[0].text
+        )
+        assert fin["ok"] is True
+        rec = rt.ledger.get_task(tid)
+        assert rec is not None
+        lock_evs = rec.get("lock_events", [])
+        assert len(lock_evs) == 2
+        assert lock_evs[0]["outcome"] == "bounced" and lock_evs[0]["held_by"] == "agent-1"
+        assert lock_evs[1]["outcome"] == "waited" and lock_evs[1]["held_by"] == "agent-1"
+
+        with open(fin["html_path"], "r", encoding="utf-8") as fh:
+            html_text = fh.read()
+        assert "Lease Contention" in html_text
+        assert "BOUNCED" in html_text
+        assert "WAITED" in html_text
+        # Cost/Tokens box is omitted automatically when neither cost_usd nor tokens is supplied
+        assert "Cost / Tokens" not in html_text
+    finally:
+        rt.close()
+

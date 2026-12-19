@@ -143,7 +143,9 @@ class ResourceLockManager:
         ttl = max(1.0, min(float(ttl_s), 3600.0))
         wait_sec = max(0.0, min(float(wait_ms) / 1000.0, 30.0))
         meta_json = json.dumps(metadata or {}, ensure_ascii=False)
+        t0 = time.perf_counter()
         deadline = time.monotonic() + wait_sec
+        contended_with: str | None = None
 
         while True:
             now = time.time()
@@ -170,7 +172,8 @@ class ResourceLockManager:
                             (res, own, acq, expires_at, meta_json),
                         )
                         conn.execute("COMMIT")
-                        return {
+                        waited_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                        out: dict[str, Any] = {
                             "ok": True,
                             "resource": res,
                             "owner": own,
@@ -179,9 +182,14 @@ class ResourceLockManager:
                             "acquired_at": acq,
                             "expires_at": expires_at,
                             "expires_in_s": round(ttl, 2),
+                            "waited_ms": waited_ms,
                         }
+                        if contended_with is not None:
+                            out["contended_with"] = contended_with
+                        return out
                     else:
                         conn.execute("ROLLBACK")
+                        contended_with = str(row[0])
                         holder_meta: dict[str, Any] = {}
                         try:
                             holder_meta = json.loads(row[3]) if row[3] else {}
@@ -195,6 +203,7 @@ class ResourceLockManager:
                             "held_by": row[0],
                             "expires_at": row[2],
                             "expires_in_s": round(max(0.0, row[2] - now), 2),
+                            "waited_ms": round((time.perf_counter() - t0) * 1000.0, 1),
                             "holder_metadata": holder_meta,
                         }
                 except Exception:
@@ -208,7 +217,14 @@ class ResourceLockManager:
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return conflict or {"ok": False, "reason": "resource_locked", "resource": res}
+                if conflict is not None:
+                    conflict["waited_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+                return conflict or {
+                    "ok": False,
+                    "reason": "resource_locked",
+                    "resource": res,
+                    "waited_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                }
             time.sleep(min(0.05, remaining))
 
     def renew(
@@ -448,6 +464,7 @@ class TaskLedger:
             "verification": [],
             "files_touched": [],
             "resources_used": [],
+            "lock_events": [],
             "cost_usd": None,
             "tokens": None,
             "metadata": metadata or {},
@@ -558,6 +575,84 @@ class TaskLedger:
             files_touched=files_touched,
             verification=verification,
             resources=resources,
+        )
+
+    def log_lock_event(
+        self,
+        task_id: str,
+        resource: str,
+        outcome: str,
+        held_by: str | None = None,
+        waited_ms: float = 0.0,
+        detail: str = "",
+    ) -> dict[str, Any]:
+        """Record a resource-lease contention event (bounced or waited) onto a task record."""
+        now = time.time()
+        with self._lock:
+            record = self._read_unlocked(task_id)
+            if record is None:
+                return {"ok": False, "error": f"Task not found: {task_id}"}
+            events = record.setdefault("lock_events", [])
+            ev = {
+                "index": len(events) + 1,
+                "timestamp": now,
+                "iso": _utc_iso(now),
+                "resource": str(resource),
+                "outcome": str(outcome),
+                "held_by": held_by,
+                "waited_ms": round(float(waited_ms), 1),
+                "detail": (detail or "")[:300],
+            }
+            events.append(ev)
+            if resource and resource not in record["resources_used"]:
+                record["resources_used"].append(resource)
+            step_summary = (
+                detail
+                if detail
+                else f"lease {outcome} on {resource}"
+                + (f" (held by {held_by})" if held_by else "")
+                + (f" after {ev['waited_ms']} ms" if ev["waited_ms"] > 0 else "")
+            )
+            record["steps"].append(
+                {
+                    "index": len(record["steps"]) + 1,
+                    "timestamp": now,
+                    "iso": _utc_iso(now),
+                    "tool": "resource_lock",
+                    "summary": step_summary[:400],
+                    "ok": outcome != "bounced",
+                    "elapsed_ms": ev["waited_ms"],
+                    "target": str(resource)[:200],
+                }
+            )
+            self._write_unlocked(record)
+            return {
+                "ok": True,
+                "task_id": record["task_id"],
+                "lock_event_index": ev["index"],
+                "total_lock_events": len(events),
+            }
+
+    def log_lock_event_for_agent(
+        self,
+        agent_id: str,
+        resource: str,
+        outcome: str,
+        held_by: str | None = None,
+        waited_ms: float = 0.0,
+        detail: str = "",
+    ) -> dict[str, Any] | None:
+        """Auto-log a resource-lease contention event if ``agent_id`` has an active task."""
+        tid = self.active_task_id(agent_id)
+        if not tid:
+            return None
+        return self.log_lock_event(
+            task_id=tid,
+            resource=resource,
+            outcome=outcome,
+            held_by=held_by,
+            waited_ms=waited_ms,
+            detail=detail,
         )
 
     def finish_task(
@@ -718,28 +813,40 @@ def _render_task_html(rec: dict[str, Any]) -> str:
     duration_str = f"{duration:.2f}s" if isinstance(duration, (int, float)) else "running"
 
     cost = rec.get("cost_usd")
-    cost_str = f"${cost:.4f}" if isinstance(cost, (int, float)) else "—"
-
     tokens = rec.get("tokens")
-    if isinstance(tokens, dict):
-        tok_str = ", ".join(f"{esc(str(k))}: {esc(str(v))}" for k, v in tokens.items())
+    cost_parts: list[str] = []
+    if isinstance(cost, (int, float)):
+        cost_parts.append(f"${cost:.4f}")
+    if isinstance(tokens, dict) and tokens:
+        cost_parts.append(", ".join(f"{esc(str(k))}: {esc(str(v))}" for k, v in tokens.items()))
     elif tokens is not None:
-        tok_str = esc(str(tokens))
-    else:
-        tok_str = "—"
-
-    files_html = (
-        "".join(f'<span class="pill">{esc(f)}</span>' for f in rec.get("files_touched", []))
-        or '<span class="muted">None recorded</span>'
+        cost_parts.append(esc(str(tokens)))
+    cost_meta_box = (
+        f'<div class="meta-box"><div class="meta-k">Cost / Tokens</div><div class="meta-v">{" · ".join(cost_parts)}</div></div>'
+        if cost_parts
+        else ""
     )
 
-    res_html = (
-        "".join(f'<span class="pill">{esc(r)}</span>' for r in rec.get("resources_used", []))
-        or '<span class="muted">None recorded</span>'
+    files_list = rec.get("files_touched") or []
+    files_section = (
+        '<section class="card"><h2>Files Touched</h2><div class="pills">'
+        + "".join(f'<span class="pill">{esc(f)}</span>' for f in files_list)
+        + "</div></section>"
+        if files_list
+        else ""
+    )
+
+    res_list = rec.get("resources_used") or []
+    res_section = (
+        '<section class="card"><h2>Shared Resources Used</h2><div class="pills">'
+        + "".join(f'<span class="pill">{esc(r)}</span>' for r in res_list)
+        + "</div></section>"
+        if res_list
+        else ""
     )
 
     ver_items = []
-    for v in rec.get("verification", []):
+    for v in rec.get("verification") or []:
         if isinstance(v, dict):
             icon = "✓" if v.get("passed", True) else "✕"
             cls = "ok" if v.get("passed", True) else "fail"
@@ -750,10 +857,10 @@ def _render_task_html(rec: dict[str, Any]) -> str:
             )
         else:
             ver_items.append(f'<li class="ok"><span class="badge">✓</span> {esc(str(v))}</li>')
-    ver_html = (
-        f'<ul class="verify-list">{"".join(ver_items)}</ul>'
+    ver_section = (
+        f'<section class="card"><h2>Verification &amp; Proof</h2><ul class="verify-list">{"".join(ver_items)}</ul></section>'
         if ver_items
-        else '<p class="muted">No verification checks recorded.</p>'
+        else ""
     )
 
     step_rows = []
@@ -774,6 +881,29 @@ def _render_task_html(rec: dict[str, Any]) -> str:
     steps_body = (
         "".join(step_rows)
         or '<tr><td colspan="6" class="muted">No steps logged yet.</td></tr>'
+    )
+
+    lock_events = rec.get("lock_events") or []
+    lock_rows = []
+    for ev in lock_events:
+        out_s = str(ev.get("outcome", "bounced")).lower()
+        ev_cls = "fail" if out_s == "bounced" else "ok"
+        lock_rows.append(
+            "<tr>"
+            f'<td class="ts">{esc(str(ev.get("iso", "")))}</td>'
+            f'<td><code>{esc(str(ev.get("resource", "")))}</code></td>'
+            f'<td><span class="st {ev_cls}">{esc(out_s.upper())}</span></td>'
+            f'<td>{esc(str(ev.get("held_by") or "—"))}</td>'
+            f'<td class="ms">{float(ev.get("waited_ms", 0.0)):.1f} ms</td>'
+            f'<td>{esc(str(ev.get("detail", "")))}</td>'
+            "</tr>"
+        )
+    lock_section = (
+        '<section class="card"><h2>Lease Contention &amp; Waits</h2>'
+        "<table><thead><tr><th>UTC</th><th>Resource</th><th>Outcome</th><th>Held By</th><th>Wait</th><th>Detail</th></tr></thead>"
+        f"<tbody>{''.join(lock_rows)}</tbody></table></section>"
+        if lock_rows
+        else ""
     )
 
     summary_block = (
@@ -877,22 +1007,14 @@ def _render_task_html(rec: dict[str, Any]) -> str:
       <div class="meta-box"><div class="meta-k">Started</div><div class="meta-v">{esc(str(rec.get("started_iso", "")))}</div></div>
       <div class="meta-box"><div class="meta-k">Duration</div><div class="meta-v">{esc(duration_str)}</div></div>
       <div class="meta-box"><div class="meta-k">Steps</div><div class="meta-v">{len(rec.get("steps", []))}</div></div>
-      <div class="meta-box"><div class="meta-k">Cost / Tokens</div><div class="meta-v">{esc(cost_str)} · {tok_str}</div></div>
+      {cost_meta_box}
     </div>
   </header>
   {summary_block}
-  <section class="card">
-    <h2>Verification &amp; Proof</h2>
-    {ver_html}
-  </section>
-  <section class="card">
-    <h2>Files Touched</h2>
-    <div class="pills">{files_html}</div>
-  </section>
-  <section class="card">
-    <h2>Shared Resources Used</h2>
-    <div class="pills">{res_html}</div>
-  </section>
+  {ver_section}
+  {files_section}
+  {res_section}
+  {lock_section}
   <section class="card">
     <h2>Step Timeline</h2>
     <table>

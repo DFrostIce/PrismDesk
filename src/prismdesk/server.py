@@ -1002,6 +1002,15 @@ class PrismDeskRuntime:
         if agent_id:
             lock_res = self.locks.acquire(res_key, owner=agent_id, ttl_s=15.0, wait_ms=0)
             if not lock_res.get("ok"):
+                if lock_res.get("reason") == "resource_locked":
+                    self.ledger.log_lock_event_for_agent(
+                        agent_id,
+                        resource=res_key,
+                        outcome="bounced",
+                        held_by=lock_res.get("held_by"),
+                        waited_ms=float(lock_res.get("waited_ms", 0.0)),
+                        detail=f"bg_action.{action} bounced; held by {lock_res.get('held_by')} ({lock_res.get('expires_in_s')}s TTL)",
+                    )
                 return [self._text({**lock_res, "hwnd": hwnd, **self._timing_meta(mark_action=False)})]
             temp_lock_acquired = not bool(lock_res.get("renewed"))
 
@@ -1868,6 +1877,24 @@ class PrismDeskRuntime:
                     wait_ms=wait_ms,
                     metadata=metadata,
                 )
+                if not res.get("ok") and res.get("reason") == "resource_locked":
+                    self.ledger.log_lock_event_for_agent(
+                        agent_id,
+                        resource=str(res.get("resource") or resource),
+                        outcome="bounced",
+                        held_by=res.get("held_by"),
+                        waited_ms=float(res.get("waited_ms", 0.0)),
+                        detail=f"bounced by {res.get('held_by')} ({res.get('expires_in_s')}s TTL remaining)",
+                    )
+                elif res.get("ok") and res.get("contended_with"):
+                    self.ledger.log_lock_event_for_agent(
+                        agent_id,
+                        resource=str(res.get("resource") or resource),
+                        outcome="waited",
+                        held_by=res.get("contended_with"),
+                        waited_ms=float(res.get("waited_ms", 0.0)),
+                        detail=f"waited {res.get('waited_ms', 0.0)} ms for {res.get('contended_with')} to release",
+                    )
             elif action == "renew":
                 res = self.locks.renew(resource=resource, owner=agent_id, ttl_s=ttl_s)
             elif action == "release":
