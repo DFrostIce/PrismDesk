@@ -1,0 +1,269 @@
+"""CLI entrypoint for PrismDesk MCP server (stdio, authenticated Streamable HTTP, and MsRdpEx setup)."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import logging
+import os
+import secrets
+import sys
+
+import anyio
+from mcp.server.stdio import stdio_server
+
+from .capture import DEFAULT_IMAGE_FORMAT
+from .coords import DEFAULT_MAX_DIM
+from .overlay import CAPTURE_VISIBLE_DEFAULT, parse_capture_visible
+from .remote_target import MSRDPEX_PINNED_VERSION, download_msrdpex
+from .server import PrismDeskRuntime, build_authenticated_http_app, create_server
+
+
+async def _run_clean_stdio(mcp) -> None:
+    """Run MCP stdio transport on a dedicated dup'd stdout fd while routing print() to stderr.
+
+    Prevents third-party libraries (such as dxcam's background capture thread) from ever
+    corrupting the JSON-RPC stdout pipe.
+    """
+    real_stdout_buf = os.fdopen(os.dup(1), "wb", buffering=0)
+    sys.stdout = sys.stderr
+    stdout_file = anyio.wrap_file(io.TextIOWrapper(real_stdout_buf, encoding="utf-8"))
+    try:
+        async with stdio_server(stdout=stdout_file) as (read_stream, write_stream):
+            await mcp._mcp_server.run(
+                read_stream,
+                write_stream,
+                mcp._mcp_server.create_initialization_options(),
+            )
+    finally:
+        try:
+            real_stdout_buf.close()
+        except Exception:
+            pass
+
+
+def _run_setup_msrdpex(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(
+        prog="prismdesk setup-msrdpex",
+        description=(
+            "Download and SHA-256 verify Devolutions MsRdpEx (MIT-licensed) for native Windows Child Sessions."
+        ),
+    )
+    p.add_argument(
+        "--version",
+        default=MSRDPEX_PINNED_VERSION,
+        help=f"Devolutions MsRdpEx release tag or 'latest' (default: {MSRDPEX_PINNED_VERSION}).",
+    )
+    p.add_argument(
+        "--arch",
+        choices=("x64", "arm64", "x86"),
+        default=None,
+        help="Target Windows architecture (default: auto-detect).",
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-download even if MsRdpEx is already installed.",
+    )
+    ns = p.parse_args(argv)
+    try:
+        res = download_msrdpex(version=ns.version, arch=ns.arch, force=ns.force)
+        print(json.dumps(res, indent=2))
+        return 0
+    except Exception as exc:
+        print(f"[prismdesk] Failed to install MsRdpEx: {exc}", file=sys.stderr)
+        return 1
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="prismdesk",
+        description=(
+            "PrismDesk — Universal Windows Computer-Use MCP server with multi-backend routing, "
+            "Liquid Glass HUD & Live PiP, and hardware-aware safety. "
+            "Run `prismdesk setup-msrdpex` to install Devolutions MsRdpEx for Windows Child Sessions."
+        ),
+    )
+    p.add_argument(
+        "--http",
+        action="store_true",
+        help="Run with authenticated Streamable HTTP transport (+ /stream/mjpeg & /api/steer routes) instead of stdio.",
+    )
+    p.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Bind address for --http mode (default: 127.0.0.1; non-loopback requires --auth-token).",
+    )
+    p.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="Port for --http mode (default: 8765).",
+    )
+    p.add_argument(
+        "--auth-token",
+        default=None,
+        help="Bearer token for --http mode (or set PRISMDESK_AUTH_TOKEN; auto-generated on loopback if omitted).",
+    )
+    p.add_argument(
+        "--hands-free",
+        action="store_true",
+        help="Start in unattended Hands-Free autonomous mode (enables display keep-awake, auto-approves confirmations; double-Esc still stops).",
+    )
+    p.add_argument(
+        "--cursor-speed",
+        choices=("fast", "balanced", "deliberate"),
+        default="balanced",
+        help="Cursor pacing preset (default: balanced).",
+    )
+    p.add_argument(
+        "--show-bar",
+        action="store_true",
+        help="Show the Floating Command Bar immediately on startup (always toggleable via Ctrl+Alt+Space).",
+    )
+    p.add_argument(
+        "--no-bar",
+        action="store_true",
+        help="Disable the Floating Command Bar and interactive popup UI (pure headless).",
+    )
+    p.add_argument(
+        "--max-dim",
+        type=int,
+        default=DEFAULT_MAX_DIM,
+        help=f"Default canonical max dimension in px (default: {DEFAULT_MAX_DIM}, 0=unscaled).",
+    )
+    p.add_argument(
+        "--default-format",
+        choices=("jpeg", "webp", "png"),
+        default=DEFAULT_IMAGE_FORMAT,
+        help=f"Default screenshot format (default: {DEFAULT_IMAGE_FORMAT}).",
+    )
+    p.add_argument(
+        "--no-overlay",
+        action="store_true",
+        help="Disable the click-through screen overlay, cursor aura, and status HUD.",
+    )
+    p.add_argument(
+        "--no-hooks",
+        action="store_true",
+        help="Disable low-level physical mouse/keyboard takeover hooks.",
+    )
+    p.add_argument(
+        "--capture-visible",
+        default=None,
+        help=(
+            "Comma-separated overlays visible in screenshots & screen recordings: "
+            "none, all, overlay (canvas+hud), canvas (drawings/cursor trail), hud (status pill), "
+            f"bar (command bar & confirm popups), pip (live PiP). Default: {CAPTURE_VISIBLE_DEFAULT} "
+            "(or PRISMDESK_CAPTURE_VISIBLE env var)."
+        ),
+    )
+    p.add_argument(
+        "--include-overlay-in-capture",
+        action="store_true",
+        help="Shorthand for --capture-visible all (shows all overlays, bar, and PiP in screenshots & recordings).",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Do not inject OS input events (useful for testing).",
+    )
+    p.add_argument(
+        "--log-level",
+        default="WARNING",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+        help="Logging level on stderr (default: WARNING).",
+    )
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] in ("setup-msrdpex", "download-msrdpex"):
+        return _run_setup_msrdpex(raw_argv[1:])
+
+    args = _build_parser().parse_args(raw_argv)
+
+    # Never write anything to stdout in stdio mode — route all logs strictly to stderr.
+    logging.basicConfig(
+        stream=sys.stderr,
+        level=getattr(logging, args.log_level),
+        format="[prismdesk] %(levelname)s %(name)s: %(message)s",
+    )
+
+    is_loopback = args.host in ("127.0.0.1", "localhost", "::1")
+    auth_token = (args.auth_token or os.environ.get("PRISMDESK_AUTH_TOKEN", "")).strip() or None
+    if args.http:
+        if not is_loopback and not auth_token:
+            print(
+                "[prismdesk] ERROR: Refusing to bind non-loopback --host without --auth-token "
+                "(or PRISMDESK_AUTH_TOKEN).",
+                file=sys.stderr,
+            )
+            return 2
+        if not auth_token:
+            auth_token = secrets.token_urlsafe(32)
+            print(
+                f"[prismdesk] Generated session Bearer token for http://{args.host}:{args.port}: {auth_token}",
+                file=sys.stderr,
+            )
+
+    raw_capture_visible = (
+        args.capture_visible
+        if args.capture_visible is not None
+        else (os.environ.get("PRISMDESK_CAPTURE_VISIBLE", "").strip() or None)
+    )
+    try:
+        capture_vis = parse_capture_visible(
+            raw_capture_visible,
+            include_overlay_in_capture=args.include_overlay_in_capture,
+        )
+    except ValueError as exc:
+        print(f"[prismdesk] ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    rt = PrismDeskRuntime(
+        enable_overlay=not args.no_overlay,
+        enable_hooks=not args.no_hooks,
+        enable_control_bar=not args.no_bar,
+        show_bar_on_start=args.show_bar,
+        exclude_overlay_from_capture=not args.include_overlay_in_capture,
+        capture_visible=capture_vis,
+        dry_run=args.dry_run,
+        mode="hands_free" if args.hands_free else "supervised",
+        cursor_speed=args.cursor_speed,
+        default_max_dim=args.max_dim,
+        default_format=args.default_format,
+    )
+    mcp, _ = create_server(runtime=rt, host=args.host, port=args.port)
+
+    try:
+        if args.http:
+            import uvicorn
+
+            mcp.settings.stateless_http = True
+            mcp.settings.json_response = True
+            asgi_app = build_authenticated_http_app(
+                mcp=mcp,
+                auth_token=auth_token,
+                host=args.host,
+                port=args.port,
+            )
+            uvicorn.run(
+                asgi_app,
+                host=args.host,
+                port=args.port,
+                log_level=args.log_level.lower(),
+            )
+        else:
+            anyio.run(_run_clean_stdio, mcp)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        rt.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

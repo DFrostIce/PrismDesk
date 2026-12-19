@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Machine-specific & runtime artifacts
+*.wsb
+*.rdp
+*.log
+ui_state.json
+child_session.json
+cdp_profile*/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
