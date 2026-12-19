@@ -16,6 +16,12 @@ PrismDesk gives **any** MCP-compatible AI client (Claude Desktop, Claude Code, C
 ## Showcase
 
 <p align="center">
+  <img src="assets/showcase_multi_cursor.gif" alt="PrismDesk v0.2 Simultaneous Multi-Cursor Desktop Engine" width="880" />
+  <br/>
+  <sub><strong>Simultaneous Multi-Cursor Desktop Engine (<code>session_id</code> + <code>headless=False</code>)</strong> — 3 parallel visible Chrome CDP sessions driven simultaneously with independent color-coded virtual cursors and click ripples while your real mouse stays completely free.</sub>
+</p>
+
+<p align="center">
   <img src="assets/showcase_command_bar.png" alt="PrismDesk Floating Command Bar" width="760" />
   <br/>
   <sub><strong>Floating Command Bar (<code>Ctrl+Alt+Space</code>)</strong> — freely draggable across monitors, Supervised ↔ Hands-Free toggle, <code>1x / 2x / 3x</code> cursor speed, continuous toggle-to-stop voice steering, live text steering, PiP toggle, and Stop/Resume.</sub>

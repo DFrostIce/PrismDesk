@@ -331,3 +331,20 @@ async def test_server_v02_coordination_and_pool_tools(tmp_path, monkeypatch):
         assert tr_fin["ok"] is True and tr_fin["html_path"] is not None
     finally:
         rt.close()
+
+
+def test_glass_ui_subprocess_starts_without_stdin_deadlock():
+    """Regression test: PySide6 Liquid Glass subprocess must initialize promptly without falling back to Tkinter."""
+    pytest.importorskip("PySide6")
+    from prismdesk.control_bar import FloatingCommandBar
+
+    t0 = time.perf_counter()
+    bar = FloatingCommandBar(enabled=True, initial_visible=False)
+    try:
+        assert bar.start() is True
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 4.5, f"Glass Qt6 subprocess took too long ({elapsed:.2f}s)"
+        assert len(bar.hwnds) >= 2
+    finally:
+        bar.stop()
+

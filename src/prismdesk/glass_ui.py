@@ -2117,6 +2117,11 @@ def run_glass_subprocess_bridge(controller: Any) -> None:
             except Exception:
                 pass
         reader.join(timeout=1.0)
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except Exception:
+            pass
         raise RuntimeError("Glass Qt6 UI subprocess failed to initialize.")
 
     controller._running = True
@@ -2229,6 +2234,11 @@ def run_glass_subprocess_bridge(controller: Any) -> None:
                 except Exception:
                     pass
         reader.join(timeout=1.0)
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except Exception:
+            pass
 
 
 def _run_subprocess_main() -> None:
@@ -2395,9 +2405,11 @@ def _run_subprocess_main() -> None:
     def _notify_ready() -> None:
         if proxy._ready.wait(timeout=12.0):
             _send({"event": "ready", "hwnds": sorted(proxy._hwnds)})
+            # Start stdin pump ONLY after Qt + all imports finish initializing to avoid
+            # Windows synchronous pipe lock contention during startup.
+            threading.Thread(target=_stdin_pump, daemon=True).start()
 
     threading.Thread(target=_notify_ready, daemon=True).start()
-    threading.Thread(target=_stdin_pump, daemon=True).start()
     run_glass_qt_session(proxy)
 
 
