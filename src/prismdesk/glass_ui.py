@@ -362,50 +362,65 @@ def run_glass_qt_session(controller: Any) -> None:
             p.setRenderHint(QPainter.Antialiasing)
             rect = QRectF(1, 1, self.width() - 2, self.height() - 2)
             if self._listening:
-                bg = QColor(14, 165, 233, 76)
-                rim = QColor(251, 113, 133, 225)
+                bg = QColor(34, 48, 86, 130)
+                rim_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+                rim_grad.setColorAt(0.0, QColor(103, 232, 249, 235))
+                rim_grad.setColorAt(0.5, QColor(244, 114, 182, 235))
+                rim_grad.setColorAt(1.0, QColor(192, 132, 252, 235))
+                pen = QPen(QBrush(rim_grad), 1.35)
             elif self._hovered:
-                bg = QColor(255, 255, 255, 24)
-                rim = QColor(125, 211, 252, 130)
+                bg = QColor(255, 255, 255, 22)
+                rim_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+                rim_grad.setColorAt(0.0, QColor(103, 232, 249, 165))
+                rim_grad.setColorAt(1.0, QColor(192, 132, 252, 165))
+                pen = QPen(QBrush(rim_grad), 1.05)
             else:
-                bg = QColor(255, 255, 255, 12)
-                rim = QColor(255, 255, 255, 34)
+                bg = QColor(16, 20, 40, 120)
+                pen = QPen(QColor(167, 139, 250, 62), 1.0)
             p.setBrush(QBrush(bg))
-            p.setPen(QPen(rim, 1.15 if self._listening else 1.0))
-            p.drawRoundedRect(rect, 10, 10)
+            p.setPen(pen)
+            p.drawRoundedRect(rect, 11, 11)
 
-            # 5 glowing audio waveform bars
+            # 7 spectral aurora equalizer bars (ice-cyan -> crystal-white -> prism-violet)
             cx = self.width() / 2.0
             cy = self.height() / 2.0
-            base_h = [6.0, 12.0, 17.0, 11.0, 6.0]
-            bar_w = 2.6
-            gap = 5.2
-            start_x = cx - 2 * gap
+            base_h = [4.5, 9.0, 14.5, 18.0, 13.5, 8.5, 4.5]
+            bar_w = 2.2
+            gap = 4.1
+            start_x = cx - 3 * gap
+            palette = [
+                QColor(103, 232, 249),
+                QColor(125, 211, 252),
+                QColor(186, 230, 253),
+                QColor(240, 249, 255),
+                QColor(216, 180, 254),
+                QColor(192, 132, 252),
+                QColor(167, 139, 250),
+            ]
             for i, bh in enumerate(base_h):
                 if self._listening:
-                    amp = 0.45 + 0.55 * abs(math.sin(self._phase + i * 0.85))
-                    h = max(4.0, 18.0 * amp)
-                    col = QColor(125, 211, 252, 255)
+                    amp = 0.35 + 0.65 * abs(math.sin(self._phase + i * 0.72))
+                    h = max(4.0, 19.0 * amp)
+                    col = QColor(palette[i].red(), palette[i].green(), palette[i].blue(), 255)
                 else:
-                    wobble = 1.0 + (0.12 * math.sin(self._phase + i * 0.9) if self._hovered else 0.0)
+                    wobble = 1.0 + (0.14 * math.sin(self._phase + i * 0.85) if self._hovered else 0.0)
                     h = bh * wobble
-                    col = QColor(56, 189, 248, 235)
+                    col = QColor(palette[i].red(), palette[i].green(), palette[i].blue(), 235)
                 x = start_x + i * gap - bar_w / 2.0
                 y = cy - h / 2.0
-                if self._listening:
-                    p.setBrush(QBrush(QColor(56, 189, 248, 70)))
+                if self._listening or self._hovered:
+                    p.setBrush(QBrush(QColor(col.red(), col.green(), col.blue(), 68 if self._listening else 38)))
                     p.setPen(Qt.NoPen)
-                    p.drawRoundedRect(QRectF(x - 1.5, y - 1.5, bar_w + 3.0, h + 3.0), 3, 3)
+                    p.drawRoundedRect(QRectF(x - 1.4, y - 1.4, bar_w + 2.8, h + 2.8), 3, 3)
                 p.setBrush(QBrush(col))
                 p.setPen(Qt.NoPen)
-                p.drawRoundedRect(QRectF(x, y, bar_w, h), 1.4, 1.4)
+                p.drawRoundedRect(QRectF(x, y, bar_w, h), 1.2, 1.2)
 
             if self._listening:
-                # Pulsing live recording dot in the top-right corner
                 dot_a = int(175 + 80 * (0.5 + 0.5 * math.sin(self._phase * 1.3)))
                 p.setBrush(QBrush(QColor(244, 63, 94, dot_a)))
                 p.setPen(Qt.NoPen)
-                p.drawEllipse(QPointF(self.width() - 6.5, 6.5), 2.6, 2.6)
+                p.drawEllipse(QPointF(self.width() - 6.0, 6.0), 2.5, 2.5)
 
     class VectorIconButton(QWidget):
         """Crisp anti-aliased vector icon button (pip, pin, expand, close)."""
@@ -523,44 +538,86 @@ def run_glass_qt_session(controller: Any) -> None:
             p = QPainter(self)
             p.setRenderHint(QPainter.Antialiasing)
             if self._paused:
-                dot = QColor(245, 158, 11)
+                c_left = QColor(245, 158, 11)
+                c_right = QColor(251, 146, 60)
                 label = "Paused"
             elif self._mode == "hands_free":
-                dot = QColor(52, 211, 153)
+                c_left = QColor(45, 212, 191)
+                c_right = QColor(56, 189, 248)
                 label = "Hands-Free"
             elif self._mode == "guide":
-                dot = QColor(129, 140, 248)
+                c_left = QColor(99, 102, 241)
+                c_right = QColor(192, 132, 252)
                 label = "Guide"
             else:
-                dot = QColor(56, 189, 248)
+                c_left = QColor(56, 189, 248)
+                c_right = QColor(139, 92, 246)
                 label = "Supervised"
 
             r = QRectF(1, 1, self.width() - 2, self.height() - 2)
-            bg_a = 30 if self._hovered else 14
-            p.setBrush(QBrush(QColor(255, 255, 255, bg_a)))
-            p.setPen(QPen(QColor(dot.red(), dot.green(), dot.blue(), 90 if self._hovered else 48), 1.0))
-            p.drawRoundedRect(r, 11, 11)
+            # Luminous aurora gradient capsule (Concept 3 style)
+            fill_a = 108 if self._hovered else 78
+            fill_grad = QLinearGradient(r.topLeft(), r.bottomRight())
+            fill_grad.setColorAt(0.0, QColor(c_left.red(), c_left.green(), c_left.blue(), fill_a))
+            fill_grad.setColorAt(1.0, QColor(c_right.red(), c_right.green(), c_right.blue(), fill_a))
+            rim_grad = QLinearGradient(r.topLeft(), r.bottomRight())
+            rim_grad.setColorAt(0.0, QColor(c_left.red(), c_left.green(), c_left.blue(), 220 if self._hovered else 185))
+            rim_grad.setColorAt(0.5, QColor(240, 249, 255, 210))
+            rim_grad.setColorAt(1.0, QColor(c_right.red(), c_right.green(), c_right.blue(), 220 if self._hovered else 185))
+            p.setBrush(QBrush(fill_grad))
+            p.setPen(QPen(QBrush(rim_grad), 1.15))
+            p.drawRoundedRect(r, 15, 15)
 
-            # Pulsing halo + crisp center dot
+            # Mini faceted crystal prism triangle icon inside the left of the pill
             cy = self.height() / 2.0
-            cx = 15.0
-            glow_r = 6.0 + 2.2 * (0.5 + 0.5 * math.sin(self._pulse))
-            grad = QRadialGradient(QPointF(cx, cy), glow_r)
-            grad.setColorAt(0.0, QColor(dot.red(), dot.green(), dot.blue(), 150))
-            grad.setColorAt(1.0, QColor(dot.red(), dot.green(), dot.blue(), 0))
-            p.setBrush(QBrush(grad))
+            cx = 16.5
+            pr = 6.2 + 0.45 * math.sin(self._pulse)
+            top = QPointF(cx, cy - pr)
+            bl = QPointF(cx - pr * 0.92, cy + pr * 0.72)
+            br = QPointF(cx + pr * 0.92, cy + pr * 0.72)
+            mid = QPointF(cx, cy + pr * 0.22)
+
             p.setPen(Qt.NoPen)
-            p.drawEllipse(QPointF(cx, cy), glow_r, glow_r)
-            p.setBrush(QBrush(dot))
-            p.drawEllipse(QPointF(cx, cy), 3.6, 3.6)
+            left_f = QPainterPath()
+            left_f.moveTo(top)
+            left_f.lineTo(bl)
+            left_f.lineTo(mid)
+            left_f.closeSubpath()
+            p.setBrush(QBrush(QColor(186, 230, 253, 235)))
+            p.drawPath(left_f)
+
+            right_f = QPainterPath()
+            right_f.moveTo(top)
+            right_f.lineTo(br)
+            right_f.lineTo(mid)
+            right_f.closeSubpath()
+            p.setBrush(QBrush(QColor(c_right.red(), c_right.green(), c_right.blue(), 230)))
+            p.drawPath(right_f)
+
+            bot_f = QPainterPath()
+            bot_f.moveTo(bl)
+            bot_f.lineTo(br)
+            bot_f.lineTo(mid)
+            bot_f.closeSubpath()
+            p.setBrush(QBrush(QColor(c_left.red(), c_left.green(), c_left.blue(), 220)))
+            p.drawPath(bot_f)
+
+            tri = QPainterPath()
+            tri.moveTo(top)
+            tri.lineTo(br)
+            tri.lineTo(bl)
+            tri.closeSubpath()
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(248, 250, 252, 235), 0.9))
+            p.drawPath(tri)
 
             font = QFont("Segoe UI Variable Text", 9)
             font.setWeight(QFont.DemiBold)
             p.setFont(font)
-            p.setPen(QColor(241, 245, 249, 245))
+            p.setPen(QColor(248, 250, 252, 252))
             avail_w = max(20, int(self.width() - 34))
             lbl_fit = QFontMetrics(font).elidedText(label, Qt.ElideRight, avail_w)
-            p.drawText(QRectF(26, 0, avail_w, self.height()), Qt.AlignVCenter | Qt.AlignLeft, lbl_fit)
+            p.drawText(QRectF(28, 0, avail_w, self.height()), Qt.AlignVCenter | Qt.AlignLeft, lbl_fit)
 
     class SpeedSegmentWidget(QWidget):
         """Sleek frosted 1x / 2x / 3x segmented speed switch (Deliberate / Balanced / Fast)."""
@@ -617,15 +674,18 @@ def run_glass_qt_session(controller: Any) -> None:
             for i, lbl in enumerate(labels):
                 sr = QRectF(3 + i * seg_w, 3, seg_w, self.height() - 6)
                 if i == active_idx:
-                    p.setBrush(QBrush(QColor(255, 255, 255, 42)))
-                    p.setPen(QPen(QColor(186, 230, 253, 130), 0.9))
-                    p.drawRoundedRect(sr, 8, 8)
-                    p.setPen(QColor(248, 250, 252, 255))
+                    sg = QLinearGradient(sr.topLeft(), sr.bottomRight())
+                    sg.setColorAt(0.0, QColor(103, 232, 249, 64))
+                    sg.setColorAt(1.0, QColor(167, 139, 250, 56))
+                    p.setBrush(QBrush(sg))
+                    p.setPen(QPen(QColor(186, 230, 253, 175), 0.95))
+                    p.drawRoundedRect(sr, 9, 9)
+                    p.setPen(QColor(103, 232, 249, 255))
                 else:
                     if i == self._hover_idx:
-                        p.setBrush(QBrush(QColor(255, 255, 255, 16)))
+                        p.setBrush(QBrush(QColor(255, 255, 255, 18)))
                         p.setPen(Qt.NoPen)
-                        p.drawRoundedRect(sr, 8, 8)
+                        p.drawRoundedRect(sr, 9, 9)
                     p.setPen(QColor(148, 163, 184, 215))
                 p.drawText(sr, Qt.AlignCenter, lbl)
 
@@ -687,7 +747,7 @@ def run_glass_qt_session(controller: Any) -> None:
             target = QRectF(ox, oy, nw, nh)
             p.drawPixmap(target, self._pixmap, QRectF(0, 0, pw, ph))
 
-            # Glowing radial virtual cursor & animated click ripple
+            # Faceted crystal virtual cursor & Direction 1 double-ring caustic click ripple
             if self._cursor_xy is not None and self._src_size is not None:
                 sw, sh = self._src_size
                 if sw > 0 and sh > 0:
@@ -697,25 +757,56 @@ def run_glass_qt_session(controller: Any) -> None:
                     if age < 0.55:
                         prog = age / 0.55
                         ease = 1.0 - (1.0 - prog) ** 3
-                        rr = 10.0 + 22.0 * ease
-                        a = int(200 * (1.0 - prog))
-                        p.setBrush(QBrush(QColor(56, 189, 248, int(a * 0.28))))
-                        p.setPen(QPen(QColor(125, 211, 252, a), 2.0))
+                        rr = 9.0 + 21.0 * ease
+                        a = int(215 * (1.0 - prog))
+                        # Outer lavender caustic halo + inner ice-cyan ring (Direction 1)
+                        p.setBrush(Qt.NoBrush)
+                        p.setPen(QPen(QColor(167, 139, 250, int(a * 0.55)), 1.6))
+                        p.drawEllipse(QPointF(cx, cy), rr + 6.0, rr + 6.0)
+                        p.setBrush(QBrush(QColor(103, 232, 249, int(a * 0.20))))
+                        p.setPen(QPen(QColor(186, 230, 253, a), 1.8))
                         p.drawEllipse(QPointF(cx, cy), rr, rr)
 
-                    # Soft cyan glow halo
-                    grad = QRadialGradient(QPointF(cx, cy), 16.0)
-                    grad.setColorAt(0.0, QColor(56, 189, 248, 185))
-                    grad.setColorAt(0.5, QColor(56, 189, 248, 70))
-                    grad.setColorAt(1.0, QColor(56, 189, 248, 0))
+                    # Soft aurora glow halo around crystal pointer tip
+                    grad = QRadialGradient(QPointF(cx, cy), 15.0)
+                    grad.setColorAt(0.0, QColor(103, 232, 249, 175))
+                    grad.setColorAt(0.55, QColor(167, 139, 250, 62))
+                    grad.setColorAt(1.0, QColor(167, 139, 250, 0))
                     p.setBrush(QBrush(grad))
                     p.setPen(Qt.NoPen)
-                    p.drawEllipse(QPointF(cx, cy), 16.0, 16.0)
+                    p.drawEllipse(QPointF(cx, cy), 15.0, 15.0)
 
-                    # Crisp glowing pointer core
-                    p.setBrush(QBrush(QColor(56, 189, 248, 235)))
-                    p.setPen(QPen(QColor(240, 249, 255, 245), 1.8))
-                    p.drawEllipse(QPointF(cx, cy), 5.5, 5.5)
+                    # Faceted crystal pointer arrow (Concept 3 PiP cursor)
+                    tip = QPointF(cx, cy)
+                    l_wing = QPointF(cx, cy + 15.5)
+                    notch = QPointF(cx + 5.2, cy + 11.2)
+                    r_wing = QPointF(cx + 12.2, cy + 10.2)
+                    f1 = QPainterPath()
+                    f1.moveTo(tip)
+                    f1.lineTo(l_wing)
+                    f1.lineTo(notch)
+                    f1.closeSubpath()
+                    p.setBrush(QBrush(QColor(224, 242, 254, 245)))
+                    p.setPen(Qt.NoPen)
+                    p.drawPath(f1)
+
+                    f2 = QPainterPath()
+                    f2.moveTo(tip)
+                    f2.lineTo(r_wing)
+                    f2.lineTo(notch)
+                    f2.closeSubpath()
+                    p.setBrush(QBrush(QColor(103, 232, 249, 240)))
+                    p.drawPath(f2)
+
+                    outline = QPainterPath()
+                    outline.moveTo(tip)
+                    outline.lineTo(l_wing)
+                    outline.lineTo(notch)
+                    outline.lineTo(r_wing)
+                    outline.closeSubpath()
+                    p.setBrush(Qt.NoBrush)
+                    p.setPen(QPen(QColor(248, 250, 252, 250), 1.15))
+                    p.drawPath(outline)
 
             # Subtle inner glass frame rim
             p.setClipping(False)
@@ -732,51 +823,85 @@ def run_glass_qt_session(controller: Any) -> None:
         accent: QColor,
         amber_edges: bool = False,
     ) -> None:
-        # Multi-pass ambient drop shadow
+        # Multi-pass ambient drop shadow + subtle aurora underglow
         for i in range(6, 0, -1):
             expand = i * 2.2
             sr = rect.adjusted(-expand, -expand + 2.5, expand, expand + 4.5)
-            alpha = max(3, int(22 - i * 3))
-            p.setBrush(QBrush(QColor(2, 6, 18, alpha)))
+            alpha = max(3, int(24 - i * 3))
+            p.setBrush(QBrush(QColor(4, 6, 22, alpha)))
             p.setPen(Qt.NoPen)
             p.drawRoundedRect(sr, radius + expand * 0.4, radius + expand * 0.4)
 
-        # Frosted dark acrylic fill
+        # Soft outer iridescent refraction halo
+        halo_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        if amber_edges:
+            halo_grad.setColorAt(0.0, QColor(251, 191, 36, 46))
+            halo_grad.setColorAt(0.5, QColor(167, 139, 250, 34))
+            halo_grad.setColorAt(1.0, QColor(245, 158, 11, 46))
+        else:
+            halo_grad.setColorAt(0.0, QColor(103, 232, 249, 44))
+            halo_grad.setColorAt(0.5, QColor(94, 234, 212, 30))
+            halo_grad.setColorAt(1.0, QColor(167, 139, 250, 48))
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QBrush(halo_grad), 3.6))
+        p.drawRoundedRect(rect.adjusted(-1.2, -1.2, 1.2, 1.2), radius + 1.2, radius + 1.2)
+
+        # Deep obsidian-indigo translucent liquid-crystal fill
         fill = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-        fill.setColorAt(0.0, QColor(28, 38, 54, 224))
-        fill.setColorAt(0.5, QColor(18, 25, 38, 232))
-        fill.setColorAt(1.0, QColor(12, 18, 28, 238))
+        fill.setColorAt(0.0, QColor(26, 30, 54, 226))
+        fill.setColorAt(0.5, QColor(15, 19, 36, 234))
+        fill.setColorAt(1.0, QColor(10, 13, 26, 242))
         p.setBrush(QBrush(fill))
         p.setPen(Qt.NoPen)
         p.drawRoundedRect(rect, radius, radius)
 
-        # Subtle top-half frosted glass sheen
+        # Internal aurora corner caustics + top glass sheen clipped cleanly inside panel
         clip = QPainterPath()
         clip.addRoundedRect(rect, radius, radius)
         p.save()
         p.setClipPath(clip)
-        sheen = QLinearGradient(rect.topLeft(), QPointF(rect.left(), rect.top() + rect.height() * 0.48))
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 26))
+
+        # Left ice-cyan refraction caustic + right prism-violet refraction caustic
+        g_left = QRadialGradient(QPointF(rect.left() + rect.width() * 0.10, rect.bottom()), max(rect.height(), 110.0) * 0.95)
+        g_left.setColorAt(0.0, QColor(103, 232, 249, 44 if not amber_edges else 28))
+        g_left.setColorAt(1.0, QColor(103, 232, 249, 0))
+        p.fillRect(rect, QBrush(g_left))
+
+        g_right = QRadialGradient(QPointF(rect.right() - rect.width() * 0.08, rect.top() + rect.height() * 0.25), max(rect.height(), 110.0) * 0.95)
+        g_right.setColorAt(0.0, QColor(167, 139, 250, 46 if not amber_edges else 34))
+        g_right.setColorAt(1.0, QColor(167, 139, 250, 0))
+        p.fillRect(rect, QBrush(g_right))
+
+        sheen = QLinearGradient(rect.topLeft(), QPointF(rect.left(), rect.top() + rect.height() * 0.46))
+        sheen.setColorAt(0.0, QColor(240, 249, 255, 30))
         sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
         p.fillRect(rect, QBrush(sheen))
 
         if amber_edges:
-            # Soft glowing warm amber side-blooms for confirmation dialog
-            for gx in (rect.left(), rect.right()):
-                ag = QRadialGradient(QPointF(gx, rect.center().y()), rect.height() * 0.68)
-                ag.setColorAt(0.0, QColor(245, 158, 11, 78))
+            # Warm luminous golden-amber edge caustics for Pending Approvals (Concept 3 style)
+            for gx, gy in ((rect.left(), rect.top()), (rect.right(), rect.bottom())):
+                ag = QRadialGradient(QPointF(gx, gy), max(rect.width(), rect.height()) * 0.55)
+                ag.setColorAt(0.0, QColor(251, 191, 36, 72))
                 ag.setColorAt(1.0, QColor(245, 158, 11, 0))
                 p.fillRect(rect, QBrush(ag))
         p.restore()
 
-        # Luminous specular border rim
-        rim = QLinearGradient(rect.topLeft(), rect.topRight())
-        rim.setColorAt(0.0, QColor(accent.red(), accent.green(), accent.blue(), 125))
-        rim.setColorAt(0.5, QColor(224, 242, 254, 175))
-        rim.setColorAt(1.0, QColor(accent.red(), accent.green(), accent.blue(), 125))
+        # Iridescent 5-stop Aurora Refraction specular border rim
+        rim = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        if amber_edges:
+            rim.setColorAt(0.0, QColor(252, 211, 77, 215))
+            rim.setColorAt(0.32, QColor(240, 249, 255, 165))
+            rim.setColorAt(0.65, QColor(167, 139, 250, 175))
+            rim.setColorAt(1.0, QColor(245, 158, 11, 215))
+        else:
+            rim.setColorAt(0.0, QColor(103, 232, 249, 215))
+            rim.setColorAt(0.28, QColor(94, 234, 212, 185))
+            rim.setColorAt(0.50, QColor(240, 249, 255, 225))
+            rim.setColorAt(0.75, QColor(167, 139, 250, 200))
+            rim.setColorAt(1.0, QColor(accent.red(), accent.green(), accent.blue(), 195))
         p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QBrush(rim), 1.25))
-        p.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
+        p.setPen(QPen(QBrush(rim), 1.45))
+        p.drawRoundedRect(rect.adjusted(0.7, 0.7, -0.7, -0.7), radius, radius)
 
     # ---- Window 1: Floating PrismDesk Command Bar (Bottom-Center Default, Freely Movable) ----
 
@@ -811,6 +936,10 @@ def run_glass_qt_session(controller: Any) -> None:
             self.grip = GlassDragGrip()
             row.addWidget(self.grip)
 
+            self.mic_btn = WaveformMicButton()
+            self.mic_btn.clicked.connect(self._on_mic)
+            row.addWidget(self.mic_btn)
+
             self.mode_pill = ModePillWidget()
             self.mode_pill.clicked.connect(self._on_toggle_mode)
             row.addWidget(self.mode_pill)
@@ -818,10 +947,6 @@ def run_glass_qt_session(controller: Any) -> None:
             self.speed_seg = SpeedSegmentWidget()
             self.speed_seg.speed_selected.connect(self._on_speed)
             row.addWidget(self.speed_seg)
-
-            self.mic_btn = WaveformMicButton()
-            self.mic_btn.clicked.connect(self._on_mic)
-            row.addWidget(self.mic_btn)
 
             self.input_box = QLineEdit()
             self.input_box.setPlaceholderText("Send a live steering note to your AI...")
@@ -1107,7 +1232,7 @@ def run_glass_qt_session(controller: Any) -> None:
             hdr.setSpacing(6)
             hdr.setContentsMargins(2, 0, 0, 0)
 
-            self.title_lbl = ElidedLabel("LIVE CDP • 60 FPS", extra_h_pad=22)
+            self.title_lbl = ElidedLabel("Live PiP", extra_h_pad=22)
             self.title_lbl.setStyleSheet(
                 """
                 QLabel {
@@ -1308,8 +1433,8 @@ def run_glass_qt_session(controller: Any) -> None:
             self.setStyleSheet(
                 """
                 QFrame#ApprovalItemCard {
-                    background: rgba(15, 23, 42, 165);
-                    border: 1px solid rgba(255, 255, 255, 34);
+                    background: rgba(16, 20, 40, 178);
+                    border: 1px solid rgba(167, 139, 250, 58);
                     border-radius: 14px;
                 }
                 """
@@ -1330,11 +1455,11 @@ def run_glass_qt_session(controller: Any) -> None:
                 badge.setStyleSheet(
                     f"""
                     QLabel {{
-                        background: rgba({r}, {g}, {b}, 46);
-                        color: rgb({min(255, r + 60)}, {min(255, g + 60)}, {min(255, b + 60)});
-                        border: 1px solid rgba({r}, {g}, {b}, 180);
+                        background: rgba({r}, {g}, {b}, 220);
+                        color: #0b1020;
+                        border: 1px solid rgba(255, 255, 255, 160);
                         border-radius: 9px;
-                        padding: 2px 8px;
+                        padding: 2px 9px;
                         font-family: "Segoe UI Variable Text", "Segoe UI";
                         font-size: 10px;
                         font-weight: 700;
@@ -1649,8 +1774,8 @@ def run_glass_qt_session(controller: Any) -> None:
 
             batched = n > 1
             if batched:
-                self.hdr_title.setText("Batched Approvals")
-                self.count_badge.setText(f"{n} pending")
+                self.hdr_title.setText("Pending Approvals")
+                self.count_badge.setText(f"{n} Tasks")
                 self.count_badge.show()
                 self.primary_allow_btn.setText(f"Allow All ({n})")
                 self.primary_deny_btn.setText("Deny All")

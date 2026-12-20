@@ -113,20 +113,27 @@ LRESULT = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 
 NAMED_COLORS: dict[str, tuple[int, int, int]] = {
-    "cyan": (56, 189, 248),
-    "blue": (96, 165, 250),
-    "green": (52, 211, 153),
-    "yellow": (251, 191, 36),
-    "orange": (251, 146, 60),
-    "red": (248, 113, 113),
-    "purple": (129, 140, 248),
-    "pink": (244, 114, 182),
-    "white": (241, 245, 249),
-    "black": (15, 23, 42),
+    "cyan": (103, 232, 249),     # Ice Cyan (PrismDesk primary)
+    "blue": (96, 165, 250),      # Electric Sky
+    "green": (94, 234, 212),     # Aurora Mint
+    "yellow": (252, 211, 77),    # Crystal Gold
+    "orange": (251, 146, 60),    # Solar Amber
+    "red": (248, 113, 113),      # Coral Red
+    "purple": (192, 132, 252),   # Prism Violet
+    "pink": (244, 114, 182),     # Solar Rose
+    "white": (240, 249, 255),    # Crystal White
+    "black": (12, 16, 28),       # Deep Obsidian
     "gray": (148, 163, 184),
-    "primary": (56, 189, 248),
-    "secondary": (129, 140, 248),
+    "primary": (103, 232, 249),
+    "secondary": (192, 132, 252),
 }
+
+# Luminous Aurora Refraction spectral stops (lifted from PrismDesk crystal logo)
+AURORA_CYAN = (103, 232, 249)
+AURORA_MINT = (94, 234, 212)
+AURORA_WHITE = (240, 249, 255)
+AURORA_VIOLET = (167, 139, 250)
+AURORA_INDIGO = (129, 140, 248)
 
 
 def parse_color(color: str | None, alpha: int = 230) -> tuple[int, int, int, int]:
@@ -212,7 +219,7 @@ class AnnotationItem:
 TRAIL_LIFETIME_S = 0.16
 
 
-AGENT_PALETTE: tuple[str, ...] = ("cyan", "green", "purple", "yellow", "pink", "blue")
+AGENT_PALETTE: tuple[str, ...] = ("cyan", "purple", "green", "pink", "yellow", "blue")
 
 
 def pick_agent_color(agent_id: str) -> str:
@@ -298,43 +305,79 @@ def _rgba_to_premultiplied_bgra(img: Image.Image) -> np.ndarray:
     return np.ascontiguousarray(bgra)
 
 
+def _draw_mini_prism_emblem(canvas: Image.Image, cx: int, cy: int, radius: int) -> None:
+    """Alpha-composite a faceted luminous crystal prism triangle (matching the PrismDesk logo)."""
+    r = max(5, int(radius))
+    pad = max(4, r // 2)
+    sz = 2 * (r + pad) + 2
+    layer = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    mc = r + pad
+
+    top = (mc, mc - r)
+    bl = (mc - int(round(r * 0.96)), mc + int(round(r * 0.78)))
+    br = (mc + int(round(r * 0.96)), mc + int(round(r * 0.78)))
+    mid = (mc, mc + int(round(r * 0.22)))
+
+    # Soft outer prismatic glow
+    d.ellipse((mc - r - 2, mc - r - 2, mc + r + 2, mc + r + 2), fill=(103, 232, 249, 44))
+    # Faceted crystal planes: left ice-cyan, right amethyst-violet, base aurora-mint
+    d.polygon([top, bl, mid], fill=(103, 232, 249, 215))
+    d.polygon([top, br, mid], fill=(167, 139, 250, 215))
+    d.polygon([bl, br, mid], fill=(94, 234, 212, 200))
+    # Specular white inner ridge highlight
+    d.line([top, mid], fill=(248, 250, 252, 235), width=max(1, r // 7))
+    d.line([mid, bl], fill=(186, 230, 253, 180), width=max(1, r // 9))
+    d.line([mid, br], fill=(221, 214, 254, 180), width=max(1, r // 9))
+    # Crisp crystal rim
+    d.polygon([top, br, bl], outline=(240, 249, 255, 245))
+    canvas.alpha_composite(layer, (max(0, cx - mc), max(0, cy - mc)))
+
+
 def render_hud_image(mode: str, detail: str, width: int = 440, height: int = 46) -> Image.Image:
-    """Render a crisp 2x-supersampled translucent frosted-glass status pill."""
+    """Render a crisp 2x-supersampled Luminous Aurora Refraction floating status HUD pill."""
     s = 2
     img = Image.new("RGBA", (width * s, height * s), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
     if mode == "paused":
-        accent = (245, 158, 11, 255)  # amber
-        border = (245, 158, 11, 185)
-        bg = (24, 20, 14, 232)
-        prefix = "PAUSED"
+        accent = (251, 191, 36, 255)
+        rim_left = (245, 158, 11, 215)
+        rim_right = (252, 211, 77, 195)
+        top_bg = (34, 26, 18, 226)
+        bot_bg = (16, 12, 10, 240)
+        status_label = "Paused"
     elif mode == "stopped":
-        accent = (248, 113, 113, 255)  # coral-red
-        border = (248, 113, 113, 185)
-        bg = (28, 16, 18, 232)
-        prefix = "STOPPED"
+        accent = (248, 113, 113, 255)
+        rim_left = (248, 113, 113, 220)
+        rim_right = (244, 114, 182, 195)
+        top_bg = (36, 18, 24, 226)
+        bot_bg = (18, 10, 14, 240)
+        status_label = "Stopped"
     elif mode == "hands_free":
-        accent = (52, 211, 153, 255)  # emerald
-        border = (52, 211, 153, 175)
-        bg = (14, 24, 24, 232)
-        prefix = "HANDS-FREE"
+        accent = (94, 234, 212, 255)
+        rim_left = (94, 234, 212, 215)
+        rim_right = (103, 232, 249, 210)
+        top_bg = (16, 30, 38, 226)
+        bot_bg = (10, 16, 26, 240)
+        status_label = "Hands-Free"
     elif mode == "guide":
-        accent = (129, 140, 248, 255)  # indigo
-        border = (129, 140, 248, 180)
-        bg = (20, 18, 34, 232)
-        prefix = "GUIDE"
+        accent = (192, 132, 252, 255)
+        rim_left = (103, 232, 249, 210)
+        rim_right = (192, 132, 252, 225)
+        top_bg = (24, 22, 46, 226)
+        bot_bg = (12, 12, 28, 240)
+        status_label = "Guide"
     else:
-        accent = (56, 189, 248, 255)  # sky cyan
-        border = (56, 189, 248, 170)
-        bg = (18, 25, 38, 232)
-        prefix = "AI ACTIVE"
+        accent = (103, 232, 249, 255)
+        rim_left = (103, 232, 249, 215)
+        rim_right = (167, 139, 250, 215)
+        top_bg = (24, 28, 50, 226)
+        bot_bg = (11, 14, 28, 240)
+        status_label = "Active"
 
     pad = 6 * s
     radius = (height * s - 2 * pad) // 2
-    ice = _mix_ice(accent[:3], 0.55)
-    top_bg = (28, 38, 54, 228) if mode == "acting" else (min(255, bg[0] + 10), min(255, bg[1] + 12), min(255, bg[2] + 16), 228)
-    bot_bg = (12, 18, 28, 240) if mode == "acting" else (max(0, bg[0] - 4), max(0, bg[1] - 4), max(0, bg[2] - 4), 240)
     _composite_glass_rect(
         img,
         pad,
@@ -344,48 +387,63 @@ def render_hud_image(mode: str, detail: str, width: int = 440, height: int = 46)
         radius=radius,
         top_rgba=top_bg,
         bot_rgba=bot_bg,
-        rim_rgba=border,
-        sheen_top_alpha=24,
-        rim_w=max(2, int(round(1.3 * s))),
-        ice_rgba=(ice[0], ice[1], ice[2], 170),
+        rim_rgba=rim_left,
+        rim_rgba_right=rim_right,
+        sheen_top_alpha=30,
+        rim_w=max(2, int(round(1.5 * s))),
+        ice_rgba=(240, 249, 255, 195),
+        aurora_bloom=True,
         shadow_passes=True,
         scale=s,
     )
 
-    # Glowing indicator dot (alpha-composited cleanly)
-    dot_cx = pad + 18 * s
+    # Mini faceted crystal prism emblem on the left
+    emblem_cx = pad + 20 * s
+    emblem_cy = (height * s) // 2
+    _draw_mini_prism_emblem(img, emblem_cx, emblem_cy, radius=8 * s)
+
+    # Glowing status indicator dot on the far right (Concept 3 style)
+    dot_cx = width * s - pad - 16 * s
     dot_cy = (height * s) // 2
-    dot_l = Image.new("RGBA", (20 * s, 20 * s), (0, 0, 0, 0))
+    dot_l = Image.new("RGBA", (22 * s, 22 * s), (0, 0, 0, 0))
     dd = ImageDraw.Draw(dot_l)
-    dc = 10 * s
-    dd.ellipse((dc - 7 * s, dc - 7 * s, dc + 7 * s, dc + 7 * s), fill=(accent[0], accent[1], accent[2], 70))
+    dc = 11 * s
+    dd.ellipse((dc - 8 * s, dc - 8 * s, dc + 8 * s, dc + 8 * s), fill=(accent[0], accent[1], accent[2], 78))
     dd.ellipse((dc - 4 * s, dc - 4 * s, dc + 4 * s, dc + 4 * s), fill=accent)
+    dd.ellipse((dc - 2 * s, dc - 2 * s, dc + 2 * s, dc + 2 * s), fill=(248, 250, 252, 220))
     img.alpha_composite(dot_l, (max(0, dot_cx - dc), max(0, dot_cy - dc)))
 
-    font_bold = _load_font(12 * s, bold=True)
+    font_brand = _load_font(12 * s, bold=True)
     font_reg = _load_font(12 * s, bold=False)
 
-    text_x = dot_cx + 12 * s
-    draw.text((text_x, pad + 10 * s), prefix, fill=accent, font=font_bold)
-    bbox = draw.textbbox((text_x, pad + 10 * s), prefix, font=font_bold)
+    brand = "PRISMDESK"
+    text_x = emblem_cx + 15 * s
+    ty_brand = pad + 10 * s
+    draw.text((text_x, ty_brand), brand, fill=(248, 250, 252, 252), font=font_brand)
+    bbox = draw.textbbox((text_x, ty_brand), brand, font=font_brand)
     sep_x = bbox[2] + 8 * s
 
-    sub = detail.strip() if detail else "Move mouse or 2x Esc to stop"
-    max_sub_w = max(40, (width * s - pad - 14 * s) - sep_x)
-    sub_text = f"|  {sub}"
+    sub_raw = detail.strip() if detail else status_label
+    if mode != "acting" and status_label.lower() not in sub_raw.lower():
+        sub_full = f"{status_label} · {sub_raw}"
+    else:
+        sub_full = sub_raw
+    max_sub_w = max(40, (dot_cx - 12 * s) - sep_x)
+    sub_text = f"·  {sub_full}"
     sb = draw.textbbox((0, 0), sub_text, font=font_reg)
     if (sb[2] - sb[0]) > max_sub_w:
-        trimmed = sub
+        trimmed = sub_full
         while len(trimmed) > 4:
             trimmed = trimmed[:-1]
-            cand = f"|  {trimmed}..."
+            cand = f"·  {trimmed}..."
             cb = draw.textbbox((0, 0), cand, font=font_reg)
             if (cb[2] - cb[0]) <= max_sub_w:
                 sub_text = cand
                 break
         else:
-            sub_text = "|  ..."
-    draw.text((sep_x, pad + 10 * s), sub_text, fill=(226, 232, 240, 245), font=font_reg)
+            sub_text = "·  ..."
+    sub_col = (210, 226, 248, 242) if mode in ("acting", "guide", "hands_free") else accent
+    draw.text((sep_x, ty_brand), sub_text, fill=sub_col, font=font_reg)
 
     return img.resize((width, height), Image.Resampling.LANCZOS)
 
@@ -414,10 +472,13 @@ def _composite_glass_rect(
     ice_rgba: tuple[int, int, int, int] | None = None,
     shadow_passes: bool = True,
     scale: int = 1,
+    rim_rgba_right: tuple[int, int, int, int] | None = None,
+    aurora_bloom: bool = False,
 ) -> None:
-    """Alpha-composite a true vertical-gradient Liquid Frosted Glass rounded panel onto ``canvas``.
+    """Alpha-composite a Luminous Aurora Refraction rounded glass panel onto ``canvas``.
 
-    Avoids PIL ImageDraw's alpha-replacement artifact and matches ``_paint_glass_panel`` in ``glass_ui.py``.
+    Supports horizontal iridescent spectral rims (e.g. ice-cyan -> pearl -> amethyst-violet)
+    and soft internal corner refraction blooms matching ``_paint_glass_panel`` in ``glass_ui.py``.
     """
     cw, ch = canvas.size
     pad = (10 * scale) if shadow_passes else (3 * scale)
@@ -434,7 +495,7 @@ def _composite_glass_rect(
     bw, bh = max(1, lx2 - lx1), max(1, ly2 - ly1)
     rad = max(0, min(radius, bw // 2, bh // 2))
 
-    # 1. Soft multi-pass ambient drop shadow (composited cleanly)
+    # 1. Soft multi-pass ambient drop shadow (+ subtle outer spectral aura when aurora_bloom=True)
     if shadow_passes:
         sh_layer = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
         sd = ImageDraw.Draw(sh_layer)
@@ -443,19 +504,36 @@ def _composite_glass_rect(
             sd.rounded_rectangle(
                 (lx1 - ex, ly1 - ex // 2 + 2 * scale, lx2 + ex, ly2 + ex + 3 * scale),
                 radius=rad + ex if rad else 2 * scale,
-                fill=(2, 6, 18, sh_a),
+                fill=(4, 6, 20, sh_a),
+            )
+        if aurora_bloom:
+            ex = 3 * scale
+            sd.rounded_rectangle(
+                (lx1 - ex, ly1 - ex, lx2 + ex, ly2 + ex),
+                radius=rad + ex if rad else 2 * scale,
+                outline=(rim_rgba[0], rim_rgba[1], rim_rgba[2], 42),
+                width=max(2, 3 * scale),
             )
         canvas.alpha_composite(sh_layer, (rx1, ry1))
 
-    # 2. Smooth vertical gradient fill + smooth fading top glass sheen clipped to rounded mask
+    # 2. Smooth vertical gradient fill + optional horizontal aurora refraction tint + top glass sheen
     t = np.linspace(0.0, 1.0, bh, dtype=np.float32)[:, None]
     grad = np.empty((bh, bw, 4), dtype=np.uint8)
     for ch_i in range(4):
         vals = top_rgba[ch_i] * (1.0 - t) + bot_rgba[ch_i] * t
         grad[..., ch_i] = np.clip(np.broadcast_to(vals, (bh, bw)), 0, 255).astype(np.uint8)
 
+    if aurora_bloom and bw >= 8 and bh >= 6:
+        # Subtle internal iridescent edge sheen: ice-cyan left -> amethyst-violet right
+        u = np.linspace(0.0, 1.0, bw, dtype=np.float32)[None, :]
+        edge_w = np.maximum(0.0, 1.0 - 2.4 * np.minimum(u, 1.0 - u)) * 0.14
+        r_r = rim_rgba_right if rim_rgba_right is not None else (AURORA_VIOLET[0], AURORA_VIOLET[1], AURORA_VIOLET[2], rim_rgba[3])
+        for ch_i in range(3):
+            tint_c = rim_rgba[ch_i] * (1.0 - u) + r_r[ch_i] * u
+            base_c = grad[:, :, ch_i].astype(np.float32)
+            grad[:, :, ch_i] = np.clip(base_c * (1.0 - edge_w) + tint_c * edge_w, 0, 255).astype(np.uint8)
+
     if sheen_top_alpha > 0 and bh >= 4:
-        # Smooth linear fade from sheen_top_alpha at y=0 to 0 at 48% height (zero hard cut line!)
         sheen_h = max(2, int(bh * 0.48))
         st = np.linspace(1.0, 0.0, sheen_h, dtype=np.float32)[:, None]
         sa = (sheen_top_alpha / 255.0) * st
@@ -476,14 +554,42 @@ def _composite_glass_rect(
     body = Image.fromarray(body_a, mode="RGBA")
     canvas.alpha_composite(body, (x1, y1))
 
-    # 3. Crisp specular border rim + delicate ice-white top catchlight
-    rim_layer = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
-    rd = ImageDraw.Draw(rim_layer)
-    rd.rounded_rectangle((lx1, ly1, lx2, ly2), radius=rad, outline=rim_rgba, width=max(1, rim_w))
+    # 3. Iridescent gradient specular border rim + delicate crystal-white top catchlight
+    if rim_rgba_right is not None and bw >= 8 and bh >= 8:
+        rim_mask = Image.new("L", (bw, bh), 0)
+        rmd = ImageDraw.Draw(rim_mask)
+        rmd.rounded_rectangle((0, 0, bw - 1, bh - 1), radius=rad, outline=255, width=max(1, rim_w))
+        u = np.linspace(0.0, 1.0, bw, dtype=np.float32)[None, :]
+        # 3-stop horizontal aurora rim: rim_rgba -> pearl/white midpoint -> rim_rgba_right
+        mid_c = (
+            min(255, (rim_rgba[0] + rim_rgba_right[0]) // 2 + 55),
+            min(255, (rim_rgba[1] + rim_rgba_right[1]) // 2 + 55),
+            min(255, (rim_rgba[2] + rim_rgba_right[2]) // 2 + 55),
+            min(255, max(rim_rgba[3], rim_rgba_right[3]) + 20),
+        )
+        rim_arr = np.empty((bh, bw, 4), dtype=np.uint8)
+        rm_a = np.asarray(rim_mask, dtype=np.float32) / 255.0
+        left_w = np.clip(1.0 - 2.0 * u, 0.0, 1.0)
+        mid_w = np.clip(1.0 - np.abs(2.0 * u - 1.0), 0.0, 1.0)
+        right_w = np.clip(2.0 * u - 1.0, 0.0, 1.0)
+        for ch_i in range(3):
+            col_1d = rim_rgba[ch_i] * left_w + mid_c[ch_i] * mid_w + rim_rgba_right[ch_i] * right_w
+            rim_arr[..., ch_i] = np.clip(np.broadcast_to(col_1d, (bh, bw)), 0, 255).astype(np.uint8)
+        alpha_1d = rim_rgba[3] * left_w + mid_c[3] * mid_w + rim_rgba_right[3] * right_w
+        rim_arr[..., 3] = np.clip(np.broadcast_to(alpha_1d, (bh, bw)) * rm_a, 0, 255).astype(np.uint8)
+        canvas.alpha_composite(Image.fromarray(rim_arr, mode="RGBA"), (x1, y1))
+    else:
+        rim_layer = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+        rd = ImageDraw.Draw(rim_layer)
+        rd.rounded_rectangle((lx1, ly1, lx2, ly2), radius=rad, outline=rim_rgba, width=max(1, rim_w))
+        canvas.alpha_composite(rim_layer, (rx1, ry1))
+
     if ice_rgba is not None and bw > 2 * rad + 8 * scale:
+        catch = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+        cd = ImageDraw.Draw(catch)
         inset = max(rad, 8 * scale)
-        rd.line((lx1 + inset, ly1 + max(1, rim_w // 2), lx2 - inset, ly1 + max(1, rim_w // 2)), fill=ice_rgba, width=max(1, scale))
-    canvas.alpha_composite(rim_layer, (rx1, ry1))
+        cd.line((lx1 + inset, ly1 + max(1, rim_w // 2), lx2 - inset, ly1 + max(1, rim_w // 2)), fill=ice_rgba, width=max(1, scale))
+        canvas.alpha_composite(catch, (rx1, ry1))
 
 
 def render_canvas_image(
@@ -540,6 +646,8 @@ def render_canvas_image(
                 bot_c = (12, 18, 30, 38)
                 sheen_a = 16
 
+            # Complementary iridescent right-side refraction color (ice-cyan -> prism-violet by default)
+            sec_rgb = AURORA_VIOLET if item.color.strip().lower() in ("cyan", "primary", "blue", "") else _mix_ice(rgb, 0.35)
             _composite_glass_rect(
                 img,
                 x1,
@@ -549,10 +657,12 @@ def render_canvas_image(
                 radius=rad,
                 top_rgba=top_c,
                 bot_rgba=bot_c,
-                rim_rgba=(rgb[0], rgb[1], rgb[2], 155 if kind != "highlight" else 180),
+                rim_rgba=(rgb[0], rgb[1], rgb[2], 215 if kind != "highlight" else 225),
+                rim_rgba_right=(sec_rgb[0], sec_rgb[1], sec_rgb[2], 215),
                 sheen_top_alpha=sheen_a,
-                rim_w=border_w,
-                ice_rgba=(ice[0], ice[1], ice[2], 155),
+                rim_w=max(border_w, int(round(1.8 * s))),
+                ice_rgba=(ice[0], ice[1], ice[2], 185),
+                aurora_bloom=True,
                 shadow_passes=True,
                 scale=s,
             )
@@ -585,6 +695,7 @@ def render_canvas_image(
             x2 = x1 + c["width"] * s
             y2 = y1 + c["height"] * s
             rad = max(12 * s, c.get("radius", 18) * s)
+            sec_rgb = AURORA_VIOLET if item.color.strip().lower() in ("cyan", "primary", "blue", "") else _mix_ice(rgb, 0.35)
             _composite_glass_rect(
                 img,
                 x1,
@@ -592,12 +703,14 @@ def render_canvas_image(
                 x2,
                 y2,
                 radius=rad,
-                top_rgba=(28, 38, 54, 228),
-                bot_rgba=(12, 18, 28, 240),
-                rim_rgba=(rgb[0], rgb[1], rgb[2], 145),
-                sheen_top_alpha=24,
-                rim_w=max(1, int(round(1.3 * s))),
-                ice_rgba=(ice[0], ice[1], ice[2], 175),
+                top_rgba=(24, 28, 50, 228),
+                bot_rgba=(11, 14, 28, 240),
+                rim_rgba=(rgb[0], rgb[1], rgb[2], 195),
+                rim_rgba_right=(sec_rgb[0], sec_rgb[1], sec_rgb[2], 195),
+                sheen_top_alpha=28,
+                rim_w=max(1, int(round(1.4 * s))),
+                ice_rgba=(240, 249, 255, 190),
+                aurora_bloom=True,
                 shadow_passes=True,
                 scale=s,
             )
@@ -717,83 +830,110 @@ def render_canvas_image(
             x1, y1 = (c["x"] - ox) * s, (c["y"] - oy) * s
             _draw_tag(img, draw, x1, y1, item.label or "Note", rgba, font, scale=s)
 
-    # Expanding radial click ripples (cubic ease-out)
+    # Direction 1: Clean double-ring optical caustic click ripples (ice-cyan inner + lavender outer halo)
     for rip in ripples:
         t = (now - rip.started_at) / max(rip.duration_s, 0.05)
         if t < 0.0 or t > 1.0:
             continue
         ease = 1.0 - (1.0 - t) ** 3
         cx, cy = (rip.px - ox) * s, (rip.py - oy) * s
-        r = int((10 + 30 * ease) * s)
-        alpha = int(215 * (1.0 - t))
+        r = int((10 + 26 * ease) * s)
+        alpha = int(225 * (1.0 - t))
         if rip.color:
             base = parse_color(rip.color, alpha=255)[:3]
         else:
-            base = (249, 115, 22) if rip.button == "right" else (56, 189, 248)
-        ice_rip = _mix_ice(base, 0.45)
+            base = (249, 115, 22) if rip.button == "right" else AURORA_CYAN
+        ice_rip = _mix_ice(base, 0.65)
+        outer_rgb = AURORA_VIOLET if base == AURORA_CYAN else _mix_ice(base, 0.35)
+
+        # Wide soft outer lavender/refraction halo ring
+        r_halo = r + 10 * s
+        draw.ellipse(
+            (cx - r_halo, cy - r_halo, cx + r_halo, cy + r_halo),
+            fill=(outer_rgb[0], outer_rgb[1], outer_rgb[2], max(0, int(alpha * 0.10))),
+            outline=(outer_rgb[0], outer_rgb[1], outer_rgb[2], max(0, int(alpha * 0.52))),
+            width=max(2, int(round(1.6 * s))),
+        )
+        # Mid soft chromatic glow ring
+        r_mid = r + 4 * s
+        draw.ellipse(
+            (cx - r_mid, cy - r_mid, cx + r_mid, cy + r_mid),
+            outline=(base[0], base[1], base[2], max(0, int(alpha * 0.65))),
+            width=max(2, int(round(1.8 * s))),
+        )
+        # Crisp bright crystal-white/ice inner caustic ring
         draw.ellipse(
             (cx - r, cy - r, cx + r, cy + r),
-            fill=(base[0], base[1], base[2], max(0, int(alpha * 0.20))),
+            fill=(base[0], base[1], base[2], max(0, int(alpha * 0.18))),
             outline=(ice_rip[0], ice_rip[1], ice_rip[2], max(0, alpha)),
-            width=max(2, 2 * s),
+            width=max(2, int(round(1.8 * s))),
         )
-        r_outer = r + 5 * s
-        draw.ellipse(
-            (cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer),
-            outline=(base[0], base[1], base[2], max(0, int(alpha * 0.35))),
-            width=max(2, 2 * s),
-        )
-        if t < 0.45:
-            dot_a = int(240 * (1.0 - t / 0.45))
-            draw.ellipse((cx - 5 * s, cy - 5 * s, cx + 5 * s, cy + 5 * s), fill=(base[0], base[1], base[2], dot_a))
+        if t < 0.42:
+            dot_a = int(235 * (1.0 - t / 0.42))
+            draw.ellipse((cx - 4 * s, cy - 4 * s, cx + 4 * s, cy + 4 * s), fill=(248, 250, 252, dot_a))
 
-    # Tapered luminous comet trail behind AI cursor motion
-    trail_life_s = TRAIL_LIFETIME_S
+    def _draw_direction2_chromatic_beam(
+        pts_list: list[CursorTrailPoint],
+        base_rgb: tuple[int, int, int],
+        fade_mul: float = 1.0,
+    ) -> None:
+        """Direction 2 trail: razor-clean white-core tapered laser beam with subtle cyan/violet dispersion."""
+        n_pts = len(pts_list)
+        if n_pts < 2:
+            return
+        fringe_l = AURORA_CYAN
+        fringe_r = AURORA_VIOLET
+        for idx in range(n_pts - 1):
+            p0, p1 = pts_list[idx], pts_list[idx + 1]
+            age_f = max(0.0, 1.0 - (now - p1.ts) / TRAIL_LIFETIME_S)
+            pos_f = (idx + 1) / float(n_pts - 1)
+            st = (age_f * age_f) * (0.14 + 0.86 * pos_f) * fade_mul
+            if st <= 0.02:
+                continue
+            x0, y0 = (p0.px - ox) * s, (p0.py - oy) * s
+            x1, y1 = (p1.px - ox) * s, (p1.py - oy) * s
+            dx_t, dy_t = x1 - x0, y1 - y0
+            seg_len = math.hypot(dx_t, dy_t)
+            nx, ny = ((-dy_t / seg_len, dx_t / seg_len) if seg_len > 0.5 else (0.0, 0.0))
+            disp = (1.3 + 1.1 * st) * s
+
+            # Soft outer glow in agent/mode jewel tone
+            draw.line(
+                (x0, y0, x1, y1),
+                fill=(base_rgb[0], base_rgb[1], base_rgb[2], int(52 * st)),
+                width=max(2, int(round((3.0 + 7.5 * st) * s))),
+            )
+            # Subtle dual-side chromatic prism fringes (ice-cyan left, amethyst-violet right)
+            fw = max(1, int(round((1.0 + 1.8 * st) * s)))
+            draw.line(
+                (int(x0 + nx * disp), int(y0 + ny * disp), int(x1 + nx * disp), int(y1 + ny * disp)),
+                fill=(fringe_l[0], fringe_l[1], fringe_l[2], int(145 * st)),
+                width=fw,
+            )
+            draw.line(
+                (int(x0 - nx * disp), int(y0 - ny * disp), int(x1 - nx * disp), int(y1 - ny * disp)),
+                fill=(fringe_r[0], fringe_r[1], fringe_r[2], int(135 * st)),
+                width=fw,
+            )
+            # Razor-sharp pure crystal-white laser core tapering toward the pointer tip
+            core_w = max(1, int(round((0.9 + 2.8 * st) * s)))
+            draw.line(
+                (x0, y0, x1, y1),
+                fill=(248, 250, 252, int(242 * st)),
+                width=core_w,
+            )
+
+    # Direction 2 chromatic laser trail behind foreground AI cursor
     mode_rgb = (
-        (52, 211, 153)
+        AURORA_MINT
         if (cursor_state is not None and cursor_state.mode == "hands_free")
-        else (56, 189, 248)
+        else AURORA_CYAN
     )
     if cursor_trail and len(cursor_trail) >= 2:
-        pts_live = [pt for pt in cursor_trail if (now - pt.ts) <= trail_life_s]
-        n_pts = len(pts_live)
-        if n_pts >= 2:
-            for idx in range(n_pts - 1):
-                p0 = pts_live[idx]
-                p1 = pts_live[idx + 1]
-                age_frac = max(0.0, 1.0 - (now - p1.ts) / trail_life_s)
-                age_curve = age_frac * age_frac
-                pos_frac = (idx + 1) / float(n_pts - 1)
-                strength = age_curve * (0.20 + 0.80 * pos_frac)
-                if strength <= 0.02:
-                    continue
-                x0, y0 = (p0.px - ox) * s, (p0.py - oy) * s
-                x1, y1 = (p1.px - ox) * s, (p1.py - oy) * s
-                glow_w = max(2, int(round((3 + 10 * strength) * s)))
-                core_w = max(1, int(round((1 + 4.0 * strength) * s)))
-                draw.line(
-                    (x0, y0, x1, y1),
-                    fill=(mode_rgb[0], mode_rgb[1], mode_rgb[2], int(58 * strength)),
-                    width=glow_w,
-                )
-                draw.line(
-                    (x0, y0, x1, y1),
-                    fill=(mode_rgb[0], mode_rgb[1], mode_rgb[2], int(215 * strength)),
-                    width=core_w,
-                )
-                if pos_frac > 0.55:
-                    draw.line(
-                        (x0, y0, x1, y1),
-                        fill=(224, 242, 254, int(175 * strength)),
-                        width=max(1, core_w // 2),
-                    )
-                jr = max(1, core_w // 2)
-                draw.ellipse(
-                    (x1 - jr, y1 - jr, x1 + jr, y1 + jr),
-                    fill=(mode_rgb[0], mode_rgb[1], mode_rgb[2], int(190 * strength)),
-                )
+        pts_live = [pt for pt in cursor_trail if (now - pt.ts) <= TRAIL_LIFETIME_S]
+        _draw_direction2_chromatic_beam(pts_live, mode_rgb, fade_mul=1.0)
 
-    # Live glowing multi-ring AI cursor aura (no micro-pill)
+    # Live luminous aurora AI cursor halo (subtle cyan->violet dual refraction ring)
     if cursor_state is not None:
         fade = 1.0
         if not cursor_state.active and cursor_state.ended_at is not None:
@@ -801,29 +941,29 @@ def render_canvas_image(
         if fade > 0.02:
             cx = (cursor_state.px - ox) * s
             cy = (cursor_state.py - oy) * s
-            pulse = 1.8 * math.sin(now * 9.0)
-            r_outer = int(round((24 + pulse) * s))
-            r_mid = int(round((16 + pulse * 0.6) * s))
-            r_ring = int(round((11 + pulse * 0.35) * s))
+            pulse = 1.6 * math.sin(now * 9.0)
+            r_outer = int(round((23 + pulse) * s))
+            r_mid = int(round((15 + pulse * 0.55) * s))
+            r_ring = int(round((10 + pulse * 0.3) * s))
             draw.ellipse(
                 (cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer),
-                fill=(mode_rgb[0], mode_rgb[1], mode_rgb[2], int(28 * fade)),
-                outline=(mode_rgb[0], mode_rgb[1], mode_rgb[2], int(46 * fade)),
+                fill=(AURORA_VIOLET[0], AURORA_VIOLET[1], AURORA_VIOLET[2], int(26 * fade)),
+                outline=(AURORA_VIOLET[0], AURORA_VIOLET[1], AURORA_VIOLET[2], int(62 * fade)),
                 width=max(2, 2 * s),
             )
             draw.ellipse(
                 (cx - r_mid, cy - r_mid, cx + r_mid, cy + r_mid),
-                fill=(mode_rgb[0], mode_rgb[1], mode_rgb[2], int(52 * fade)),
-                outline=(mode_rgb[0], mode_rgb[1], mode_rgb[2], int(115 * fade)),
+                fill=(mode_rgb[0], mode_rgb[1], mode_rgb[2], int(46 * fade)),
+                outline=(mode_rgb[0], mode_rgb[1], mode_rgb[2], int(145 * fade)),
                 width=max(2, 2 * s),
             )
             draw.ellipse(
                 (cx - r_ring, cy - r_ring, cx + r_ring, cy + r_ring),
-                outline=(224, 242, 254, int(225 * fade)),
-                width=max(2, 2 * s),
+                outline=(248, 250, 252, int(235 * fade)),
+                width=max(2, int(round(1.6 * s))),
             )
 
-    # Multi-Agent Simultaneous Virtual Cursors (color-coded pointers + comet trails + glass pills)
+    # Multi-Agent Simultaneous Faceted Crystal Cursors (Direction 3 pointers + Direction 2 laser trails)
     if agent_cursors:
         trails_map = agent_trails or {}
         for ac in agent_cursors:
@@ -838,69 +978,52 @@ def render_canvas_image(
                 continue
 
             ac_rgb = parse_color(ac.color, alpha=255)[:3]
-            ac_ice = _mix_ice(ac_rgb, 0.55)
+            ac_ice = _mix_ice(ac_rgb, 0.68)
+            ac_deep = (max(0, ac_rgb[0] - 42), max(0, ac_rgb[1] - 42), max(0, ac_rgb[2] - 28))
 
-            # Per-agent tapered comet trail
+            # Per-agent Direction 2 white-core chromatic laser trail
             at_pts = [pt for pt in trails_map.get(ac.agent_id, []) if (now - pt.ts) <= TRAIL_LIFETIME_S]
-            if len(at_pts) >= 2:
-                n_a = len(at_pts)
-                for idx in range(n_a - 1):
-                    p0, p1 = at_pts[idx], at_pts[idx + 1]
-                    age_f = max(0.0, 1.0 - (now - p1.ts) / TRAIL_LIFETIME_S)
-                    pos_f = (idx + 1) / float(n_a - 1)
-                    st = (age_f * age_f) * (0.20 + 0.80 * pos_f) * fade
-                    if st <= 0.02:
-                        continue
-                    ax0, ay0 = (p0.px - ox) * s, (p0.py - oy) * s
-                    ax1, ay1 = (p1.px - ox) * s, (p1.py - oy) * s
-                    draw.line(
-                        (ax0, ay0, ax1, ay1),
-                        fill=(ac_rgb[0], ac_rgb[1], ac_rgb[2], int(55 * st)),
-                        width=max(2, int(round((3 + 8 * st) * s))),
-                    )
-                    draw.line(
-                        (ax0, ay0, ax1, ay1),
-                        fill=(ac_rgb[0], ac_rgb[1], ac_rgb[2], int(215 * st)),
-                        width=max(1, int(round((1 + 3.2 * st) * s))),
-                    )
+            _draw_direction2_chromatic_beam(at_pts, ac_rgb, fade_mul=fade)
 
             cx = (ac.px - ox) * s
             cy = (ac.py - oy) * s
-            # Soft glowing halo around virtual pointer tip
+            # Luminous optical halo around virtual crystal pointer tip
             draw.ellipse(
-                (cx - 12 * s, cy - 12 * s, cx + 12 * s, cy + 12 * s),
-                fill=(ac_rgb[0], ac_rgb[1], ac_rgb[2], int(42 * fade)),
-                outline=(ac_rgb[0], ac_rgb[1], ac_rgb[2], int(95 * fade)),
+                (cx - 13 * s, cy - 13 * s, cx + 13 * s, cy + 13 * s),
+                fill=(ac_rgb[0], ac_rgb[1], ac_rgb[2], int(38 * fade)),
+                outline=(ac_ice[0], ac_ice[1], ac_ice[2], int(105 * fade)),
                 width=max(1, s),
             )
-            # Crisp virtual mouse pointer arrow anchored cleanly at (cx, cy)
-            ptr_pts = [
-                (cx, cy),
-                (cx, cy + 17 * s),
-                (cx + 4.5 * s, cy + 13 * s),
-                (cx + 8 * s, cy + 20 * s),
-                (cx + 11 * s, cy + 18.5 * s),
-                (cx + 7.5 * s, cy + 11.5 * s),
-                (cx + 13.5 * s, cy + 11.5 * s),
-            ]
-            # Subtle shadow offset
-            sh_pts = [(int(px_i + 1 * s), int(py_i + 2 * s)) for px_i, py_i in ptr_pts]
-            draw.polygon(sh_pts, fill=(2, 6, 18, int(130 * fade)))
-            int_pts = [(int(px_i), int(py_i)) for px_i, py_i in ptr_pts]
-            draw.polygon(
-                int_pts,
-                fill=(ac_rgb[0], ac_rgb[1], ac_rgb[2], int(242 * fade)),
-                outline=(ac_ice[0], ac_ice[1], ac_ice[2], int(255 * fade)),
-            )
+            # Faceted 2-tone crystal pointer anchored at (cx, cy) — mirrors PrismDesk logo cursor!
+            tip = (cx, cy)
+            left_wing = (cx, int(cy + 19 * s))
+            notch = (int(cx + 6.5 * s), int(cy + 13.5 * s))
+            right_wing = (int(cx + 15 * s), int(cy + 12.5 * s))
+            tail_l = (int(cx + 8.5 * s), int(cy + 21.5 * s))
+            tail_r = (int(cx + 11.8 * s), int(cy + 19.8 * s))
+            full_poly = [tip, left_wing, (int(cx + 4.8 * s), int(cy + 14.5 * s)), tail_l, tail_r, (int(cx + 8.2 * s), int(cy + 12.8 * s)), right_wing]
 
-            # Compact Liquid Glass agent pill tucked cleanly below-right of the pointer
+            # Subtle depth shadow
+            sh_pts = [(px_i + 1 * s, py_i + 2 * s) for px_i, py_i in full_poly]
+            draw.polygon(sh_pts, fill=(4, 6, 20, int(135 * fade)))
+            # Left crystal facet (bright ice-tinted refraction)
+            draw.polygon([tip, left_wing, notch], fill=(ac_ice[0], ac_ice[1], ac_ice[2], int(242 * fade)))
+            # Right crystal facet (rich jewel tone)
+            draw.polygon([tip, right_wing, notch], fill=(ac_rgb[0], ac_rgb[1], ac_rgb[2], int(242 * fade)))
+            # Tail stem facet
+            draw.polygon([(int(cx + 4.8 * s), int(cy + 14.5 * s)), tail_l, tail_r, (int(cx + 8.2 * s), int(cy + 12.8 * s))], fill=(ac_deep[0], ac_deep[1], ac_deep[2], int(240 * fade)))
+            # Specular central crystal ridge + crisp white outline
+            draw.line([tip, notch], fill=(255, 255, 255, int(235 * fade)), width=max(1, s))
+            draw.polygon(full_poly, outline=(248, 250, 252, int(250 * fade)))
+
+            # Jewel-tinted frosted agent pill tucked below-right of the pointer (Concept 3 style)
             badge = (ac.label or ac.agent_id).strip()[:22]
             if badge:
                 bb = draw.textbbox((0, 0), badge, font=agent_font)
                 btw, bth = bb[2] - bb[0], bb[3] - bb[1]
-                bx1 = cx + 14 * s
-                by1 = cy + 15 * s
-                bh_b = max(20 * s, bth + 8 * s)
+                bx1 = cx + 15 * s
+                by1 = cy + 16 * s
+                bh_b = max(21 * s, bth + 9 * s)
                 bw_b = btw + 18 * s
                 bx2, by2 = bx1 + bw_b, by1 + bh_b
                 if bx2 < vd.width * s - 2 and by2 < vd.height * s - 2:
@@ -911,18 +1034,20 @@ def render_canvas_image(
                         bx2,
                         by2,
                         radius=bh_b // 2,
-                        top_rgba=(24, 34, 50, int(228 * fade)),
-                        bot_rgba=(12, 18, 28, int(240 * fade)),
-                        rim_rgba=(ac_rgb[0], ac_rgb[1], ac_rgb[2], int(165 * fade)),
-                        sheen_top_alpha=int(20 * fade),
-                        rim_w=max(1, s),
-                        ice_rgba=(ac_ice[0], ac_ice[1], ac_ice[2], int(160 * fade)),
+                        top_rgba=(min(255, 24 + ac_rgb[0] // 5), min(255, 28 + ac_rgb[1] // 5), min(255, 48 + ac_rgb[2] // 5), int(232 * fade)),
+                        bot_rgba=(12, 16, 30, int(244 * fade)),
+                        rim_rgba=(ac_rgb[0], ac_rgb[1], ac_rgb[2], int(215 * fade)),
+                        rim_rgba_right=(ac_ice[0], ac_ice[1], ac_ice[2], int(215 * fade)),
+                        sheen_top_alpha=int(24 * fade),
+                        rim_w=max(1, int(round(1.2 * s))),
+                        ice_rgba=(248, 250, 252, int(175 * fade)),
+                        aurora_bloom=True,
                         shadow_passes=True,
                         scale=s,
                     )
                     tx = bx1 + 9 * s - bb[0]
                     ty = by1 + (bh_b - bth) // 2 - bb[1]
-                    draw.text((tx, ty), badge, fill=(241, 245, 249, int(250 * fade)), font=agent_font)
+                    draw.text((tx, ty), badge, fill=(248, 250, 252, int(252 * fade)), font=agent_font)
 
     if s > 1:
         resample = Image.Resampling.LANCZOS if (vd.width * vd.height) <= 900_000 else Image.Resampling.BILINEAR
@@ -956,6 +1081,7 @@ def _draw_tag(
     x2, y2 = x + w, y + h
     rad = h // 2
 
+    sec_rgb = AURORA_VIOLET if rgb == AURORA_CYAN else _mix_ice(rgb, 0.35)
     _composite_glass_rect(
         canvas,
         x,
@@ -963,12 +1089,14 @@ def _draw_tag(
         x2,
         y2,
         radius=rad,
-        top_rgba=(28, 38, 54, 228),
-        bot_rgba=(12, 18, 28, 240),
-        rim_rgba=(rgb[0], rgb[1], rgb[2], 145),
-        sheen_top_alpha=24,
-        rim_w=max(1, int(round(1.25 * s))),
-        ice_rgba=(ice[0], ice[1], ice[2], 165),
+        top_rgba=(24, 28, 50, 228),
+        bot_rgba=(11, 14, 28, 242),
+        rim_rgba=(rgb[0], rgb[1], rgb[2], 195),
+        rim_rgba_right=(sec_rgb[0], sec_rgb[1], sec_rgb[2], 195),
+        sheen_top_alpha=28,
+        rim_w=max(1, int(round(1.35 * s))),
+        ice_rgba=(240, 249, 255, 190),
+        aurora_bloom=True,
         shadow_passes=True,
         scale=s,
     )
