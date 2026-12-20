@@ -19,7 +19,13 @@ from typing import Any, Literal
 from PIL import Image
 
 from . import ensure_dpi_aware
-from .capture import CapturedFrame, DEFAULT_IMAGE_FORMAT, ImageFormat, encode_image
+from .capture import (
+    CapturedFrame,
+    DEFAULT_IMAGE_FORMAT,
+    ImageFormat,
+    draw_som_marks,
+    encode_image,
+)
 from .input_engine import resolve_vk
 from .uia import (
     CONTROL_TYPE_NAMES,
@@ -130,6 +136,8 @@ def capture_window_background(
     max_dim: int = 1600,
     diff_only: bool = False,
     capture_engine: Any | None = None,
+    som: bool = False,
+    som_max: int = 60,
 ) -> tuple[CapturedFrame, dict[str, Any]]:
     """Capture a specific window via PrintWindow(PW_RENDERFULLCONTENT) without raising or focusing it."""
     ensure_dpi_aware()
@@ -193,12 +201,54 @@ def capture_window_background(
             Image.Resampling.BILINEAR,
         )
     full_scaled_w, full_scaled_h = img.size
+    som_marks: list[dict[str, Any]] | None = None
+    if som:
+        try:
+            from .coords import CoordSpace
+            from .uia import inspect_ui as uia_inspect_ui
+
+            # Build 1:1 physical CoordSpace anchored at window top-left so UIA rects are window-relative!
+            win_cs = CoordSpace(
+                monitor_index=None,
+                origin_x=int(rect.left),
+                origin_y=int(rect.top),
+                physical_width=orig_w,
+                physical_height=orig_h,
+                canonical_width=orig_w,
+                canonical_height=orig_h,
+                scale_x=1.0,
+                scale_y=1.0,
+            )
+            ui_res = uia_inspect_ui(
+                cs=win_cs,
+                hwnd=int(hwnd),
+                max_depth=5,
+                max_elements=max(60, int(som_max) * 2),
+                interactive_only=True,
+            )
+            els = ui_res.get("elements") or []
+            som_marks = draw_som_marks(
+                img,
+                els,
+                max_marks=som_max,
+                scale_x=full_scaled_w / float(max(1, orig_w)),
+                scale_y=full_scaled_h / float(max(1, orig_h)),
+            )
+        except Exception:
+            som_marks = []
+
     diff_meta: dict[str, Any] | None = None
-    if capture_engine is not None:
+    if capture_engine is not None and not som:
+        tlen = user32.GetWindowTextLengthW(h)
+        tbuf = ctypes.create_unicode_buffer(max(1, tlen + 1))
+        if tlen > 0:
+            user32.GetWindowTextW(h, tbuf, tlen + 1)
+        win_title = tbuf.value[:120]
         img, diff_meta = capture_engine.apply_diff_crop(
             f"bg:{int(hwnd)}:{full_scaled_w}x{full_scaled_h}",
             img,
             diff_only=diff_only,
+            context_id=f"hwnd:{int(hwnd)}:{win_title}",
         )
     t_cap = time.perf_counter()
     data, mime = encode_image(img, fmt=fmt, quality=quality)
@@ -225,6 +275,8 @@ def capture_window_background(
         "stole_focus": False,
         "moved_cursor": False,
     }
+    if som_marks is not None:
+        meta["som_marks"] = som_marks
     if diff_meta is not None:
         meta["diff"] = diff_meta
     return frame, meta

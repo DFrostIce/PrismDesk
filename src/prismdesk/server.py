@@ -621,11 +621,31 @@ class PrismDeskRuntime:
         mark_x: int | None,
         mark_y: int | None,
         diff_only: bool = False,
+        som: bool = False,
+        som_max: int = 60,
     ) -> list[ImageContent | TextContent]:
         self.start()
         cs, monitors = self._build_space(monitor, max_dim)
         px, py = get_cursor_pos()
         cx, cy = physical_to_canonical(cs, px, py)
+
+        fg_info = get_foreground_window_info(cs)
+        fg_hwnd = fg_info.get("hwnd") if isinstance(fg_info, dict) else None
+        diff_context = f"hwnd:{fg_hwnd}" if fg_hwnd else None
+
+        som_elements: list[dict[str, Any]] | None = None
+        if som:
+            try:
+                ui = uia_inspect_ui(
+                    cs=cs,
+                    hwnd=fg_hwnd,
+                    max_depth=5,
+                    max_elements=max(20, min(150, int(som_max) * 2)),
+                    interactive_only=True,
+                )
+                som_elements = list(ui.get("elements") or [])
+            except Exception:
+                som_elements = []
 
         redact_rects = self._get_redact_rects(cs)
         cap_out = self.capture.capture_screenshot(
@@ -640,13 +660,16 @@ class PrismDeskRuntime:
             mark_y=mark_y,
             diff_only=diff_only,
             diff_key=f"desktop:{cs.monitor_index}:{cs.canonical_width}x{cs.canonical_height}",
+            diff_context=diff_context,
             redact_rects=redact_rects,
+            som_elements=som_elements,
+            som_max=som_max,
         )
-        frame, diff_meta = cap_out if isinstance(cap_out, tuple) else (cap_out, None)
+        frame, extra_meta = cap_out if isinstance(cap_out, tuple) else (cap_out, None)
         meta: dict[str, Any] = {
             "coord_space": cs.to_dict(),
             "cursor": {"x": cx, "y": cy, "physical_x": px, "physical_y": py},
-            "active_window": get_foreground_window_info(cs),
+            "active_window": fg_info,
             "image": {
                 "format": frame.format,
                 "width": frame.width,
@@ -661,8 +684,12 @@ class PrismDeskRuntime:
         }
         if redact_rects:
             meta["redacted_apps"] = sorted({r[4] for r in redact_rects})
-        if diff_meta is not None and diff_only:
-            meta["diff"] = diff_meta
+        if som:
+            marks = list(extra_meta.get("som_marks") or []) if isinstance(extra_meta, dict) else []
+            meta["som_marks"] = marks
+            meta["som_count"] = len(marks)
+        if extra_meta is not None and diff_only and not som:
+            meta["diff"] = extra_meta
         return [
             ImageContent(
                 type="image",
@@ -772,11 +799,14 @@ class PrismDeskRuntime:
         px, py = get_cursor_pos()
         cx, cy = physical_to_canonical(cs, px, py)
 
+        fg_info = get_foreground_window_info(cs)
+        fg_hwnd = fg_info.get("hwnd") if isinstance(fg_info, dict) else None
+
         meta: dict[str, Any] = {
             **exec_result,
             "coord_space": cs.to_dict(),
             "cursor": {"x": cx, "y": cy, "physical_x": px, "physical_y": py},
-            "active_window": get_foreground_window_info(cs),
+            "active_window": fg_info,
             "safety": self.safety.snapshot().to_dict(),
             **self._timing_meta(mark_action=True),
         }
@@ -795,6 +825,7 @@ class PrismDeskRuntime:
             cursor_canonical=(cx, cy),
             diff_only=diff_only,
             diff_key=f"desktop:{cs.monitor_index}:{cs.canonical_width}x{cs.canonical_height}",
+            diff_context=f"hwnd:{fg_hwnd}" if fg_hwnd else None,
             redact_rects=self._get_redact_rects(cs),
         )
         frame, diff_meta = cap_out if isinstance(cap_out, tuple) else (cap_out, None)
@@ -1059,7 +1090,14 @@ class PrismDeskRuntime:
     # ---- Zero-Cursor-Steal Backend Sync Handlers ----
 
     def _bg_screenshot_sync(
-        self, hwnd: int, fmt: ImageFormat, quality: int, max_dim: int, diff_only: bool = False
+        self,
+        hwnd: int,
+        fmt: ImageFormat,
+        quality: int,
+        max_dim: int,
+        diff_only: bool = False,
+        som: bool = False,
+        som_max: int = 60,
     ) -> list[ImageContent | TextContent]:
         self.start()
         proc = get_window_process_name(hwnd)
@@ -1086,6 +1124,8 @@ class PrismDeskRuntime:
                 max_dim=max_dim,
                 diff_only=diff_only,
                 capture_engine=self.capture,
+                som=som,
+                som_max=som_max,
             )
             self.control_bar.update_pip(
                 image_bytes=frame.data,
@@ -1390,6 +1430,8 @@ class PrismDeskRuntime:
         diff_only: bool = False,
         max_dim: int = 0,
         session_id: str = "default",
+        som: bool = False,
+        som_max: int = 60,
     ) -> list[ImageContent | TextContent]:
         self.start()
         sid = (session_id or "default").strip() or "default"
@@ -1404,6 +1446,8 @@ class PrismDeskRuntime:
                 diff_only=diff_only,
                 max_dim=max_dim,
                 capture_engine=self.capture,
+                som=som,
+                som_max=som_max,
             )
             self.control_bar.update_pip(
                 image_bytes=frame.data,
@@ -2650,10 +2694,11 @@ def create_server(
         instructions=(
             "PrismDesk is a universal Windows desktop control & visual guidance MCP server with ZERO-INTERFERENCE background backends and parallel multi-agent coordination.\n"
             "AUTOMATIC BACKEND SELECTION (always pick the least intrusive backend so the user can keep using their mouse/keyboard!):\n"
-            "1. WEB / BROWSER TASKS -> Use `browser_open`, `browser_dom`, `browser_act`, `browser_screenshot` (runs Chrome/Edge via CDP with a completely independent virtual cursor + live push screencast PiP; pass distinct `session_id` values to run multiple parallel browsers simultaneously—with `headless=False`, PrismDesk auto-tiles them on the desktop and renders simultaneous color-coded AI cursors + trails; use `browser_act(action='batch', actions=[...])` up to 4000 steps with `if_exists`, `wait_and_click`, `fill_form`, `wait_for`, `action='reflex'`, `action='list_sessions'`, and `action='close'` when finished).\n"
-            "2. BACKGROUND NATIVE WINDOWS APPS -> Use `list_windows` -> `bg_screenshot(hwnd, diff_only=...)` + `bg_action(hwnd, action='batch', actions=[...], agent_id=...)` (PrintWindow + UIA Invoke/Value/Toggle/Select + PostMessageW — ZERO cursor movement and ZERO focus stealing, with live virtual cursor projection when `agent_id` is set).\n"
+            "1. WEB / BROWSER TASKS -> Use `browser_open`, `browser_dom`, `browser_act`, `browser_screenshot(som=True|diff_only=True)` (runs Chrome/Edge via CDP with a completely independent virtual cursor + live push screencast PiP; pass distinct `session_id` values to run multiple parallel browsers simultaneously—with `headless=False`, PrismDesk auto-tiles them on the desktop and renders simultaneous color-coded AI cursors + trails; use `browser_act(action='batch', actions=[...])` up to 4000 steps with `if_exists`, `wait_and_click`, `fill_form`, `wait_for`, `action='reflex'`, `action='list_sessions'`, and `action='close'` when finished).\n"
+            "2. BACKGROUND NATIVE WINDOWS APPS -> Use `list_windows` -> `bg_screenshot(hwnd, som=True|diff_only=True)` + `bg_action(hwnd, action='batch', actions=[...], agent_id=...)` (PrintWindow + UIA Invoke/Value/Toggle/Select + PostMessageW — ZERO cursor movement and ZERO focus stealing, with live virtual cursor projection when `agent_id` is set).\n"
             "3. ISOLATED FULL WINDOWS DESKTOP (Native Windows Child Session, Sandbox, or VM) -> Call `remote_target(action='launch_child_session')` to open and auto-connect to a native Windows Child Session (100% independent cursor/focus on the same PC with zero VM overhead; run `prismdesk setup-msrdpex` or `remote_target(action='setup_msrdpex')` once to install verified Devolutions MsRdpEx), then proxy any tool via `remote_target(action='call', tool_name=..., arguments=...)`.\n"
-            "4. LIVE FOREGROUND DESKTOP -> Use `screenshot(diff_only=...)`, `inspect_ui`, `click_element`, `act` (supports `path` continuous strokes/polygons, `wait_for_change`, and UIA `click_element` right inside batches up to the configured `max_batch_actions`), `overlay_draw` when helping directly on the user's active screen.\n"
+            "4. LIVE FOREGROUND DESKTOP -> Use `screenshot(som=True|diff_only=True)`, `inspect_ui`, `click_element`, `act` (supports `path` continuous strokes/polygons, `wait_for_change`, `focus_window`, `wait_for_window`, and UIA `click_element`/`type_element` right inside batches up to the configured `max_batch_actions`), `overlay_draw` when helping directly on the user's active screen.\n"
+            "- VISUAL GROUNDING & SPEED: Pass `som=True` on `screenshot`, `bg_screenshot`, or `browser_screenshot` to draw numbered Set-of-Mark badges `[1]..[N]` directly on interactive controls and receive their exact coordinates/names/selectors (`som_marks`) in one turn; use `diff_only=True` on follow-up captures (auto-resets to full frame whenever the active window or browser URL changes).\n"
             "5. PARALLEL MULTI-AGENT COORDINATION & AUDIT -> Use `resource_lock` to acquire cross-process leases on shared targets (`foreground`, `hwnd:<id>`, `cdp:<session_id>`, `file:<path>`) so parallel agents never clobber each other; pass `agent_id` on `confirm_action` so concurrent approvals batch cleanly into one Approval Tray; use `task_record` (`start`/`log`/`finish`/`get`/`list`/`export_html`) to produce verifiable per-task JSON + HTML audit records (goal, steps, files touched, verification, cost).\n"
             "- Use `watch_screen` at up to 60 Hz (`poll_ms=16`) with optional `region`, `target_color`, and `on_trigger` actions for instant local desktop reflexes without LLM round-trip latency.\n"
             "- Control modes: `supervised` (human-takeover pause + confirmations), `guide` (read-only visual coaching: AI can see and draw `overlay_draw` guides, but all clicks/keys/launches are blocked), and `hands_free` (unattended autonomous). Sensitive apps (e.g. password managers) are automatically redacted from captures via `exclude_apps`.\n"
@@ -2781,10 +2826,20 @@ def create_server(
         ),
         diff_only: bool = Field(
             default=False,
-            description="When true, crop to only the changed region since the previous screenshot (with exact crop_rect offset) to cut vision tokens 3-5x.",
+            description="When true, crop to only the changed region since the previous screenshot (auto-resets to full frame if the active window changes) to cut vision tokens 3-5x.",
+        ),
+        som: bool = Field(
+            default=False,
+            description="Set-of-Mark visual grounding: overlay numbered prism badges [1]..[N] on interactive UIA controls and return their exact coordinates & names in `som_marks`.",
+        ),
+        som_max: int = Field(
+            default=60,
+            ge=5,
+            le=120,
+            description="Maximum number of Set-of-Mark badges to draw when som=true (default 60).",
         ),
     ) -> list[ImageContent | TextContent]:
-        """Capture the Windows desktop (DXGI fast path) and return [ImageContent, TextContent(json)]."""
+        """Capture the Windows desktop (DXGI fast path) with optional Set-of-Mark badges or window-aware diff crop."""
         return await anyio.to_thread.run_sync(
             rt._screenshot_sync,
             monitor,
@@ -2796,6 +2851,8 @@ def create_server(
             mark_x,
             mark_y,
             diff_only,
+            som,
+            som_max,
         )
 
     @mcp.tool(structured_output=False)
@@ -3529,12 +3586,22 @@ def create_server(
         max_dim: int = Field(default=1600, ge=0, le=4096, description="Max image dimension px (default 1600)."),
         diff_only: bool = Field(
             default=False,
-            description="When true, crop to only the changed region since the previous capture of this window.",
+            description="When true, crop to only the changed region since the previous capture of this window (auto-resets if window title changes).",
+        ),
+        som: bool = Field(
+            default=False,
+            description="Set-of-Mark visual grounding: overlay numbered badges [1]..[N] on interactive UIA controls in this window and return exact window-relative coords in `som_marks`.",
+        ),
+        som_max: int = Field(
+            default=60,
+            ge=5,
+            le=120,
+            description="Maximum number of Set-of-Mark badges to draw when som=true (default 60).",
         ),
     ) -> list[ImageContent | TextContent]:
         """Capture a background/occluded window via PrintWindow WITHOUT stealing focus or moving the user's cursor."""
         return await anyio.to_thread.run_sync(
-            rt._bg_screenshot_sync, hwnd, format, quality, max_dim, diff_only
+            rt._bg_screenshot_sync, hwnd, format, quality, max_dim, diff_only, som, som_max
         )
 
     @mcp.tool(structured_output=False)
@@ -3651,7 +3718,7 @@ def create_server(
         full_page: bool = Field(default=False, description="Capture full scrollable page (default false)."),
         diff_only: bool = Field(
             default=False,
-            description="When true, crop to only the changed region since the previous browser screenshot.",
+            description="When true, crop to only the changed region since the previous browser screenshot (auto-resets if the page URL changes).",
         ),
         max_dim: int = Field(
             default=0, ge=0, le=2560, description="Optional max dimension px to downscale for faster vision turns (0=native viewport)."
@@ -3660,10 +3727,28 @@ def create_server(
             default="default",
             description="Target CDP browser session ID (default 'default').",
         ),
+        som: bool = Field(
+            default=False,
+            description="Set-of-Mark visual grounding: overlay numbered badges [1]..[N] on interactive DOM elements and return exact viewport coords + CSS selectors in `som_marks`.",
+        ),
+        som_max: int = Field(
+            default=60,
+            ge=5,
+            le=120,
+            description="Maximum number of Set-of-Mark badges to draw when som=true (default 60).",
+        ),
     ) -> list[ImageContent | TextContent]:
-        """Capture a screenshot (or compact diff crop) of a background CDP browser session without touching the user's screen or cursor."""
+        """Capture a screenshot (with optional Set-of-Mark badges or URL-aware diff crop) of a background CDP browser session without touching the user's screen or cursor."""
         return await anyio.to_thread.run_sync(
-            rt._browser_screenshot_sync, format, quality, full_page, diff_only, max_dim, session_id
+            rt._browser_screenshot_sync,
+            format,
+            quality,
+            full_page,
+            diff_only,
+            max_dim,
+            session_id,
+            som,
+            som_max,
         )
 
     @mcp.tool(structured_output=False)

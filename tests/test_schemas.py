@@ -25,7 +25,7 @@ def test_action_union_schema_is_clean():
     schema = TypeAdapter(Action).json_schema()
     _assert_no_null_anyof_or_oneof(schema)
     assert "anyOf" in schema
-    assert len(schema["anyOf"]) == 17
+    assert len(schema["anyOf"]) == 20
 
 
 def test_overlay_union_schema_is_clean():

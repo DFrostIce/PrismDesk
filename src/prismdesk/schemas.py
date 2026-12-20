@@ -316,6 +316,45 @@ class ClickElementAction(_CleanModel):
     )
 
 
+class TypeElementAction(_CleanModel):
+    """Find a Windows UIA input by name/role/id, click it, optionally clear it, type text, and optionally press Enter."""
+
+    type: Literal["type_element"] = Field(..., description="Action type: 'type_element'.")
+    text: str = Field(..., description="Literal UTF-8 text to type into the matched element.")
+    name: Optional[str] = Field(default=None, description="Case-insensitive element name or substring.")
+    name_regex: Optional[str] = Field(default=None, description="Optional regex matching element name.")
+    control_type: Optional[str] = Field(default=None, description="Optional UIA control type e.g. 'Edit', 'ComboBox'.")
+    automation_id: Optional[str] = Field(default=None, description="Optional UIA AutomationId.")
+    hwnd: Optional[int] = Field(default=None, description="Optional window HWND to scope UIA search.")
+    clear: bool = Field(default=False, description="Select-all and clear existing text before typing (default false).")
+    press_enter: bool = Field(default=False, description="Press Enter after typing (default false).")
+    method: TypeMethod = Field(default="auto", description="Typing method: auto|keyboard|clipboard (default 'auto').")
+    wait_ms: int = Field(default=0, ge=0, le=15000, description="Retry until element appears for up to wait_ms (default 0).")
+    optional: bool = Field(default=False, description="Skip silently if element is not found (default false).")
+
+
+class FocusWindowAction(_CleanModel):
+    """Restore and focus a matching Windows window right inside an act() batch (zero extra round-trip)."""
+
+    type: Literal["focus_window"] = Field(..., description="Action type: 'focus_window'.")
+    hwnd: Optional[int] = Field(default=None, description="Exact Win32 window handle.")
+    title_regex: Optional[str] = Field(default=None, description="Case-insensitive regex matching window title.")
+    process_name: Optional[str] = Field(default=None, description="Executable name e.g. 'chrome.exe' or 'notepad'.")
+    pid: Optional[int] = Field(default=None, description="Process ID.")
+    optional: bool = Field(default=False, description="Skip silently if no matching window exists (default false).")
+
+
+class WaitForWindowAction(_CleanModel):
+    """Wait until a matching Windows window appears (and optionally focus it) inside an act() batch."""
+
+    type: Literal["wait_for_window"] = Field(..., description="Action type: 'wait_for_window'.")
+    title_regex: Optional[str] = Field(default=None, description="Case-insensitive regex matching window title.")
+    process_name: Optional[str] = Field(default=None, description="Executable name e.g. 'notepad.exe' or 'Code'.")
+    timeout_ms: int = Field(default=5000, ge=50, le=30000, description="Max wait ms 50..30000 (default 5000).")
+    focus: bool = Field(default=True, description="Focus the matched window once it appears (default true).")
+    optional: bool = Field(default=False, description="Skip silently on timeout instead of failing (default false).")
+
+
 Action = Union[
     ClickAction,
     DoubleClickAction,
@@ -334,6 +373,9 @@ Action = Union[
     WaitAction,
     WaitForChangeAction,
     ClickElementAction,
+    TypeElementAction,
+    FocusWindowAction,
+    WaitForWindowAction,
 ]
 
 

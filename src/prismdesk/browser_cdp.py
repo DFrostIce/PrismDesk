@@ -27,7 +27,7 @@ from typing import Any, Literal
 import httpx
 from PIL import Image
 
-from .capture import CapturedFrame, ImageFormat, MIME_TYPES, encode_image
+from .capture import CapturedFrame, ImageFormat, MIME_TYPES, draw_som_marks, encode_image
 
 BrowserActionKind = Literal[
     "click",
@@ -900,6 +900,8 @@ class BackgroundBrowserCDP:
         diff_only: bool = False,
         max_dim: int = 0,
         capture_engine: Any | None = None,
+        som: bool = False,
+        som_max: int = 60,
     ) -> tuple[CapturedFrame, dict[str, Any]]:
         with self._lock:
             if not self.is_running:
@@ -912,31 +914,53 @@ class BackgroundBrowserCDP:
             res = self._cdp_unlocked("Page.captureScreenshot", params)
             data = base64.b64decode(res["data"])
             t1 = time.perf_counter()
-            if not self._cached_url or not self._cached_title:
-                info = self._eval_unlocked(
-                    "({url: location.href, title: document.title})", await_promise=False
-                ) or {}
-                self._cached_url = str(info.get("url", self._cached_url))
-                self._cached_title = str(info.get("title", self._cached_title))
+            info = self._eval_unlocked(
+                "({url: location.href, title: document.title})", await_promise=False
+            ) or {}
+            if info.get("url"):
+                self._cached_url = str(info["url"])
+            if info.get("title"):
+                self._cached_title = str(info["title"])
 
             out_w, out_h = self._viewport[0], self._viewport[1]
             diff_meta: dict[str, Any] | None = None
+            som_marks: list[dict[str, Any]] | None = None
             encode_ms = 0.0
-            need_pil = bool((diff_only and capture_engine is not None) or (max_dim > 0 and max(out_w, out_h) > max_dim) or (capture_engine is not None and not full_page))
-            if need_pil and (diff_only or (max_dim > 0 and max(out_w, out_h) > max_dim)):
+            diff_key_base = f"cdp:{self._session_id}"
+            diff_ctx = f"url:{self._cached_url}"
+            need_transform = bool(som or diff_only or (max_dim > 0 and max(out_w, out_h) > max_dim))
+            if need_transform:
                 te0 = time.perf_counter()
                 img = Image.open(io.BytesIO(data)).convert("RGB")
-                if max_dim > 0 and max(img.width, img.height) > max_dim:
-                    scale = max_dim / float(max(img.width, img.height))
+                raw_w, raw_h = img.size
+                if max_dim > 0 and max(raw_w, raw_h) > max_dim:
+                    scale = max_dim / float(max(raw_w, raw_h))
                     img = img.resize(
-                        (max(1, int(round(img.width * scale))), max(1, int(round(img.height * scale)))),
+                        (max(1, int(round(raw_w * scale))), max(1, int(round(raw_h * scale)))),
                         Image.Resampling.BILINEAR,
                     )
-                if capture_engine is not None:
+                if som:
+                    try:
+                        dom_res = self._eval_unlocked(
+                            f"({_DOM_EXTRACT_JS})({max(60, int(som_max) * 2)})",
+                            await_promise=False,
+                        ) or {}
+                        els = dom_res.get("elements") or []
+                        som_marks = draw_som_marks(
+                            img,
+                            els,
+                            max_marks=som_max,
+                            scale_x=img.width / float(max(1, self._viewport[0])),
+                            scale_y=img.height / float(max(1, self._viewport[1])),
+                        )
+                    except Exception:
+                        som_marks = []
+                if capture_engine is not None and not som:
                     img, diff_meta = capture_engine.apply_diff_crop(
-                        f"cdp:{img.width}x{img.height}",
+                        f"{diff_key_base}:{img.width}x{img.height}",
                         img,
                         diff_only=diff_only,
+                        context_id=diff_ctx,
                     )
                 data, _ = encode_image(img, fmt=cdp_fmt, quality=quality)
                 out_w, out_h = img.width, img.height
@@ -945,7 +969,12 @@ class BackgroundBrowserCDP:
                 # Keep baseline thumbnail warm so a subsequent diff_only=True works on the very next turn
                 try:
                     img = Image.open(io.BytesIO(data)).convert("RGB")
-                    capture_engine.apply_diff_crop(f"cdp:{img.width}x{img.height}", img, diff_only=False)
+                    capture_engine.apply_diff_crop(
+                        f"{diff_key_base}:{img.width}x{img.height}",
+                        img,
+                        diff_only=False,
+                        context_id=diff_ctx,
+                    )
                 except Exception:
                     pass
 
@@ -967,6 +996,8 @@ class BackgroundBrowserCDP:
                 "moved_cursor": False,
                 "stole_focus": False,
             }
+            if som_marks is not None:
+                meta["som_marks"] = som_marks
             if diff_meta is not None:
                 meta["diff"] = diff_meta
             return frame, meta

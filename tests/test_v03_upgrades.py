@@ -27,8 +27,9 @@ from prismdesk.safety import SafetyController
 from prismdesk.server import PrismDeskRuntime
 
 
-def test_version_is_0_3_0():
-    assert __version__ == "0.3.0"
+def test_version_is_at_least_0_3_0():
+    parts = tuple(int(p) for p in __version__.split(".")[:3])
+    assert parts >= (0, 3, 0)
 
 
 # ---- 1. Read-only Guide mode ----

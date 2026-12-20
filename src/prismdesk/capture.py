@@ -153,6 +153,171 @@ def mask_excluded_regions(
     return masked
 
 
+def _point_in_any_rect(
+    x: int, y: int, rects: list[tuple[int, int, int, int, str]] | None
+) -> bool:
+    if not rects:
+        return False
+    for rx, ry, rw, rh, _ in rects:
+        if rx <= x <= rx + rw and ry <= y <= ry + rh:
+            return True
+    return False
+
+
+def draw_som_marks(
+    img: Image.Image,
+    elements: list[dict[str, Any]],
+    *,
+    max_marks: int = 60,
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    offset_x: int = 0,
+    offset_y: int = 0,
+    redact_rects: list[tuple[int, int, int, int, str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Overlay crisp numbered Set-of-Mark ([1], [2], ...) badges onto ``img`` in-place.
+
+    Returns the compact JSON-ready list of mark entries with exact coordinates in the
+    caller's native coordinate space (canonical desktop, window-relative, or CDP viewport).
+    Never marks elements inside ``redact_rects`` so excluded sensitive apps stay 100% private.
+    """
+    if not elements or max_marks <= 0:
+        return []
+    iw, ih = img.size
+    draw = ImageDraw.Draw(img)
+    font = None
+    try:
+        from PIL import ImageFont
+
+        for fname in ("segoeuib.ttf", "arialbd.ttf"):
+            try:
+                font = ImageFont.truetype(fname, 11)
+                break
+            except Exception:
+                continue
+    except Exception:
+        font = None
+
+    palette = (
+        (103, 232, 249),  # ice-cyan
+        (192, 132, 252),  # prism-violet
+        (94, 234, 212),   # aurora-mint
+        (252, 211, 77),   # crystal-gold
+        (244, 114, 182),  # solar-rose
+        (96, 165, 250),   # electric-sky
+    )
+
+    placed_centers: list[tuple[int, int]] = []
+    placed_tags: list[tuple[int, int, int, int]] = []
+    marks: list[dict[str, Any]] = []
+
+    for el in elements:
+        if len(marks) >= max_marks:
+            break
+        rect = el.get("rect")
+        if isinstance(rect, dict):
+            ex = int(rect.get("x", 0))
+            ey = int(rect.get("y", 0))
+            ew = int(rect.get("width", 0))
+            eh = int(rect.get("height", 0))
+            ctr = rect.get("center") or {}
+            cx = int(ctr.get("x", ex + ew // 2))
+            cy = int(ctr.get("y", ey + eh // 2))
+        else:
+            ew = int(el.get("width", 0))
+            eh = int(el.get("height", 0))
+            if "center_x" in el and "center_y" in el:
+                ex = int(el.get("x", 0))
+                ey = int(el.get("y", 0))
+                cx = int(el["center_x"])
+                cy = int(el["center_y"])
+            else:
+                cx = int(el.get("x", 0))
+                cy = int(el.get("y", 0))
+                ex = cx - ew // 2
+                ey = cy - eh // 2
+
+        if ew < 8 or eh < 8:
+            continue
+        if _point_in_any_rect(cx, cy, redact_rects):
+            continue
+
+        ix1 = int(round((ex - offset_x) * scale_x))
+        iy1 = int(round((ey - offset_y) * scale_y))
+        ix2 = int(round((ex + ew - offset_x) * scale_x))
+        iy2 = int(round((ey + eh - offset_y) * scale_y))
+        icx = int(round((cx - offset_x) * scale_x))
+        icy = int(round((cy - offset_y) * scale_y))
+        if icx < 0 or icy < 0 or icx >= iw or icy >= ih:
+            continue
+        if ix2 <= 2 or iy2 <= 2 or ix1 >= iw - 2 or iy1 >= ih - 2:
+            continue
+
+        if any(abs(icx - pcx) < 14 and abs(icy - pcy) < 12 for pcx, pcy in placed_centers):
+            continue
+
+        mark_id = len(marks) + 1
+        accent = palette[(mark_id - 1) % len(palette)]
+        tag_txt = str(mark_id)
+        try:
+            tb = draw.textbbox((0, 0), tag_txt, font=font)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        except Exception:
+            tw, th = len(tag_txt) * 7, 11
+
+        bw = max(16, tw + 8)
+        bh = max(15, th + 5)
+        bx1 = max(1, min(iw - bw - 1, ix1))
+        by1 = max(1, min(ih - bh - 1, iy1 - bh + 4 if iy1 >= bh else iy1))
+        for ox1, oy1, ox2, oy2 in placed_tags:
+            if not (bx1 + bw <= ox1 or bx1 >= ox2 or by1 + bh <= oy1 or by1 >= oy2):
+                cand_x = ox2 + 2
+                if cand_x + bw < iw - 1:
+                    bx1 = cand_x
+
+        cx1, cy1 = max(0, ix1), max(0, iy1)
+        cx2, cy2 = min(iw - 1, ix2), min(ih - 1, iy2)
+        if cx2 - cx1 >= 6 and cy2 - cy1 >= 6:
+            draw.rectangle((cx1, cy1, cx2, cy2), outline=accent, width=1)
+        draw.rounded_rectangle(
+            (bx1, by1, bx1 + bw, by1 + bh),
+            radius=4,
+            fill=(14, 18, 34),
+            outline=accent,
+            width=1,
+        )
+        draw.text(
+            (bx1 + (bw - tw) // 2, by1 + (bh - th) // 2 - 1),
+            tag_txt,
+            fill=(248, 250, 252),
+            font=font,
+        )
+
+        placed_centers.append((icx, icy))
+        placed_tags.append((bx1, by1, bx1 + bw, by1 + bh))
+
+        entry: dict[str, Any] = {
+            "id": mark_id,
+            "x": cx,
+            "y": cy,
+            "width": ew,
+            "height": eh,
+        }
+        name = str(el.get("name") or el.get("text") or "").strip()
+        if name:
+            entry["name"] = name[:80]
+        role = str(el.get("control_type") or el.get("role") or el.get("tag") or "").strip()
+        if role:
+            entry["role"] = role
+        if el.get("selector"):
+            entry["selector"] = str(el["selector"])[:120]
+        if el.get("automation_id"):
+            entry["automation_id"] = str(el["automation_id"])[:64]
+        marks.append(entry)
+
+    return marks
+
+
 @dataclass(frozen=True)
 class CapturedFrame:
     """Encoded screenshot ready to be returned via MCP ImageContent + metadata."""
@@ -179,6 +344,7 @@ class CaptureEngine:
         self._mss_tls = threading.local()
         self._mss_instances: list[object] = []
         self._diff_thumbs: dict[str, np.ndarray] = {}
+        self._diff_contexts: dict[str, str] = {}
 
     def _get_mss(self):
         sct = getattr(self._mss_tls, "sct", None)
@@ -577,13 +743,17 @@ class CaptureEngine:
         mark_y: int | None = None,
         diff_only: bool = False,
         diff_key: str | None = None,
+        diff_context: str | None = None,
         redact_rects: list[tuple[int, int, int, int, str]] | None = None,
+        som_elements: list[dict[str, Any]] | None = None,
+        som_max: int = 60,
     ) -> tuple[CapturedFrame, dict[str, object]] | CapturedFrame:
         """Capture the target CoordSpace, resize quickly to canonical dimensions, redact, annotate, and encode."""
         t0 = time.perf_counter()
         needs_resize = (cs.physical_width, cs.physical_height) != (cs.canonical_width, cs.canonical_height)
         needs_draw = bool(
             redact_rects
+            or som_elements
             or (grid and grid >= 20)
             or (include_cursor and cursor_canonical is not None)
             or (mark_x is not None and mark_y is not None)
@@ -607,6 +777,15 @@ class CaptureEngine:
         if redact_rects:
             mask_excluded_regions(img, redact_rects)
 
+        som_marks: list[dict[str, Any]] | None = None
+        if som_elements:
+            som_marks = draw_som_marks(
+                img,
+                som_elements,
+                max_marks=som_max,
+                redact_rects=redact_rects,
+            )
+
         if grid and grid >= 20:
             _draw_grid(img, spacing=grid)
         if include_cursor and cursor_canonical is not None:
@@ -615,9 +794,11 @@ class CaptureEngine:
             _draw_target_mark(img, mark_x, mark_y)
 
         diff_meta: dict[str, object] | None = None
-        if diff_key is not None or diff_only:
+        if (diff_key is not None or diff_only) and not som_elements:
             key = diff_key or f"desktop:{cs.monitor_index}:{cs.canonical_width}x{cs.canonical_height}"
-            img, diff_meta = self.apply_diff_crop(key, img, diff_only=diff_only)
+            img, diff_meta = self.apply_diff_crop(
+                key, img, diff_only=diff_only, context_id=diff_context
+            )
 
         data, mime = encode_image(img, fmt=fmt, quality=quality)
         t_enc = time.perf_counter()
@@ -632,6 +813,10 @@ class CaptureEngine:
             capture_ms=round((t_cap - t0) * 1000.0, 2),
             encode_ms=round((t_enc - t_cap) * 1000.0, 2),
         )
+        if som_marks is not None:
+            out_meta: dict[str, object] = dict(diff_meta or {})
+            out_meta["som_marks"] = som_marks
+            return frame, out_meta
         if diff_meta is not None:
             return frame, diff_meta
         return frame
@@ -726,8 +911,14 @@ class CaptureEngine:
         pad: int = 28,
         threshold: int = 12,
         max_area_ratio: float = 0.68,
+        context_id: str | None = None,
     ) -> tuple[Image.Image, dict[str, object]]:
-        """Update the cached thumbnail for cache_key and optionally crop img to only the changed region."""
+        """Update the cached thumbnail for cache_key and optionally crop img to only the changed region.
+
+        When ``context_id`` (e.g. foreground HWND or browser URL) changes from the previous
+        frame, automatically falls back to returning the full frame so diff cropping never
+        clips across unrelated windows or page navigations.
+        """
         thumb_w, thumb_h = 160, 90
         cur_thumb = np.asarray(
             img.resize((thumb_w, thumb_h), Image.Resampling.BILINEAR).convert("L"),
@@ -735,13 +926,33 @@ class CaptureEngine:
         )
         with self._lock:
             prev_thumb = self._diff_thumbs.get(cache_key)
+            prev_ctx = self._diff_contexts.get(cache_key)
             self._diff_thumbs[cache_key] = cur_thumb
+            if context_id is not None:
+                self._diff_contexts[cache_key] = context_id
+            else:
+                self._diff_contexts.pop(cache_key, None)
             if len(self._diff_thumbs) > 64:
                 oldest = next(iter(self._diff_thumbs))
                 if oldest != cache_key:
                     self._diff_thumbs.pop(oldest, None)
+                    self._diff_contexts.pop(oldest, None)
 
         full_w, full_h = img.size
+        if (
+            diff_only
+            and context_id is not None
+            and prev_ctx is not None
+            and prev_ctx != context_id
+        ):
+            return img, {
+                "diff_applied": False,
+                "reason": "context_changed",
+                "previous_context": prev_ctx,
+                "context": context_id,
+                "full_width": full_w,
+                "full_height": full_h,
+            }
         if not diff_only or prev_thumb is None or prev_thumb.shape != cur_thumb.shape:
             return img, {
                 "diff_applied": False,

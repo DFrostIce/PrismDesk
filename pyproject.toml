@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "prismdesk"
-version = "0.3.0"
-description = "Universal Windows Computer-Use MCP server with multi-backend zero-interference routing, 60 Hz DXGI capture, frosted glass HUD/PiP, luminous screen overlays, and hardware-aware human-takeover safety."
+version = "0.4.0"
+description = "Universal Windows Computer-Use MCP server with multi-backend zero-interference routing, Set-of-Mark visual grounding, 60 Hz DXGI capture, Luminous Aurora HUD/PiP, and hardware-aware human-takeover safety."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
-keywords = ["mcp", "computer-use", "windows", "desktop-automation", "cdp", "uia", "ai-agent"]
+authors = [{ name = "DFrostIce" }]
+keywords = ["mcp", "computer-use", "windows", "desktop-automation", "cdp", "uia", "ai-agent", "set-of-mark"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Win32 (MS Windows)",
@@ -47,6 +48,11 @@ dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/DFrostIce/PrismDesk"
+Repository = "https://github.com/DFrostIce/PrismDesk"
+Issues = "https://github.com/DFrostIce/PrismDesk/issues"
 
 [project.scripts]
 prismdesk = "prismdesk.cli:main"

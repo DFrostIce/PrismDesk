@@ -885,6 +885,126 @@ class Win32InputEngine:
             )
             return
 
+        if atype == "type_element":
+            if self.dry_run:
+                return
+            from .uia import find_ui_elements
+
+            wait_ms = max(0, int(action.get("wait_ms", 0)))
+            optional = bool(action.get("optional", False))
+            deadline = time.perf_counter() + wait_ms / 1000.0
+            matches: list[dict[str, Any]] = []
+            while True:
+                if safety is not None:
+                    reason = safety.check_interrupted()
+                    if reason is not None:
+                        raise InterruptedError_(reason)
+                matches = find_ui_elements(
+                    cs=cs,
+                    name=action.get("name"),
+                    name_regex=action.get("name_regex"),
+                    control_type=action.get("control_type"),
+                    automation_id=action.get("automation_id"),
+                    hwnd=action.get("hwnd"),
+                )
+                if matches or time.perf_counter() >= deadline:
+                    break
+                self._sleep_interruptible(60, safety)
+            if not matches:
+                if optional:
+                    return
+                raise LookupError(
+                    f"UI element not found in type_element: name={action.get('name')!r}, control_type={action.get('control_type')!r}"
+                )
+            center = matches[0]["rect"]["center"]
+            self._execute_single(
+                {"type": "click", "x": int(center["x"]), "y": int(center["y"]), "button": "left", "count": 1},
+                cs,
+                safety,
+                overlay,
+                capture=capture,
+                monitors=monitors,
+            )
+            self._sleep_interruptible(30, safety)
+            if bool(action.get("clear", False)):
+                self._execute_single({"type": "keypress", "keys": ["ctrl", "a"]}, cs, safety, overlay)
+                self._sleep_interruptible(15, safety)
+                self._execute_single({"type": "keypress", "keys": ["backspace"]}, cs, safety, overlay)
+                self._sleep_interruptible(15, safety)
+            self._execute_single(
+                {"type": "type", "text": str(action.get("text", "")), "method": action.get("method", "auto")},
+                cs,
+                safety,
+                overlay,
+            )
+            if bool(action.get("press_enter", False)):
+                self._sleep_interruptible(15, safety)
+                self._execute_single({"type": "keypress", "keys": ["enter"]}, cs, safety, overlay)
+            return
+
+        if atype == "focus_window":
+            if self.dry_run:
+                return
+            from .windows_wm import focus_window as wm_focus_window
+
+            optional = bool(action.get("optional", False))
+            res = wm_focus_window(
+                cs,
+                hwnd=action.get("hwnd"),
+                title_regex=action.get("title_regex"),
+                process_name=action.get("process_name"),
+                pid=action.get("pid"),
+            )
+            if not res.get("ok"):
+                if optional:
+                    return
+                raise LookupError(
+                    f"Window not found in focus_window: title_regex={action.get('title_regex')!r}, process_name={action.get('process_name')!r}"
+                )
+            self._sleep_interruptible(40, safety)
+            return
+
+        if atype == "wait_for_window":
+            if self.dry_run:
+                return
+            import re
+            from .windows_wm import focus_window as wm_focus_window, list_windows as wm_list_windows
+
+            timeout_ms = max(50, int(action.get("timeout_ms", 5000)))
+            optional = bool(action.get("optional", False))
+            do_focus = bool(action.get("focus", True))
+            title_rx = re.compile(str(action["title_regex"]), re.IGNORECASE) if action.get("title_regex") else None
+            proc_want = str(action["process_name"]).strip().lower() if action.get("process_name") else None
+            deadline = time.perf_counter() + timeout_ms / 1000.0
+            matched_hwnd: int | None = None
+            while True:
+                if safety is not None:
+                    reason = safety.check_interrupted()
+                    if reason is not None:
+                        raise InterruptedError_(reason)
+                for w in wm_list_windows(cs, include_minimized=True):
+                    if title_rx is not None and not title_rx.search(str(w.get("title") or "")):
+                        continue
+                    if proc_want is not None:
+                        wp = str(w.get("process") or "").strip().lower()
+                        if wp != proc_want and wp.removesuffix(".exe") != proc_want.removesuffix(".exe"):
+                            continue
+                    matched_hwnd = int(w["hwnd"])
+                    break
+                if matched_hwnd is not None or time.perf_counter() >= deadline:
+                    break
+                self._sleep_interruptible(80, safety)
+            if matched_hwnd is None:
+                if optional:
+                    return
+                raise TimeoutError(
+                    f"Timed out waiting for window: title_regex={action.get('title_regex')!r}, process_name={action.get('process_name')!r}"
+                )
+            if do_focus:
+                wm_focus_window(cs, hwnd=matched_hwnd)
+                self._sleep_interruptible(40, safety)
+            return
+
         raise ValueError(f"Unsupported action type: {atype!r}")
 
     def execute_batch(
