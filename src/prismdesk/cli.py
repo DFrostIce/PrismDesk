@@ -15,9 +15,16 @@ from mcp.server.stdio import stdio_server
 
 from .capture import DEFAULT_IMAGE_FORMAT
 from .coords import DEFAULT_MAX_DIM
+from .doctor import format_doctor_report, run_doctor
 from .overlay import CAPTURE_VISIBLE_DEFAULT, parse_capture_visible
 from .remote_target import MSRDPEX_PINNED_VERSION, download_msrdpex
-from .server import PrismDeskRuntime, build_authenticated_http_app, create_server
+from .server import (
+    DEFAULT_MAX_BATCH_ACTIONS,
+    PrismDeskRuntime,
+    build_authenticated_http_app,
+    create_server,
+    parse_max_batch_actions,
+)
 
 
 async def _run_clean_stdio(mcp) -> None:
@@ -41,6 +48,34 @@ async def _run_clean_stdio(mcp) -> None:
             real_stdout_buf.close()
         except Exception:
             pass
+
+
+def _run_doctor(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(
+        prog="prismdesk doctor",
+        description=(
+            "Run one-shot environment diagnostics for PrismDesk (DPI, DXGI/MSS capture, "
+            "Liquid Glass UI, CDP browser, UIA, offline Speech, Child Sessions, SQLite WAL) "
+            "and print a ready-to-paste MCP client config."
+        ),
+    )
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON instead of the formatted human report.",
+    )
+    p.add_argument(
+        "--no-speech",
+        action="store_true",
+        help="Skip probing Windows SAPI offline speech recognition (faster).",
+    )
+    ns = p.parse_args(argv)
+    report = run_doctor(check_speech=not ns.no_speech)
+    if ns.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(format_doctor_report(report))
+    return 0 if report.get("ok") else 1
 
 
 def _run_setup_msrdpex(argv: list[str]) -> int:
@@ -82,7 +117,8 @@ def _build_parser() -> argparse.ArgumentParser:
         description=(
             "PrismDesk — Universal Windows Computer-Use MCP server with multi-backend routing, "
             "Liquid Glass HUD & Live PiP, and hardware-aware safety. "
-            "Run `prismdesk setup-msrdpex` to install Devolutions MsRdpEx for Windows Child Sessions."
+            "Run `prismdesk doctor` for environment diagnostics or `prismdesk setup-msrdpex` "
+            "to install Devolutions MsRdpEx for Windows Child Sessions."
         ),
     )
     p.add_argument(
@@ -112,6 +148,26 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Start in unattended Hands-Free autonomous mode (enables display keep-awake, auto-approves confirmations; double-Esc still stops).",
     )
     p.add_argument(
+        "--guide",
+        action="store_true",
+        help="Start in read-only Guide mode (AI can see and draw visual overlay annotations, while all input/launch actions are blocked).",
+    )
+    p.add_argument(
+        "--exclude-app",
+        action="append",
+        default=None,
+        help=(
+            "Process name(s) to redact/mask from screenshots & captures (repeatable or comma-separated, "
+            "e.g. --exclude-app 1password.exe --exclude-app signal.exe; also reads PRISMDESK_EXCLUDE_APPS). "
+            "Built-in password managers are masked by default unless --no-default-exclude-apps is passed."
+        ),
+    )
+    p.add_argument(
+        "--no-default-exclude-apps",
+        action="store_true",
+        help="Disable the built-in password manager capture redaction list (1Password, Bitwarden, KeePass, etc.).",
+    )
+    p.add_argument(
         "--cursor-speed",
         choices=("fast", "balanced", "deliberate"),
         default="balanced",
@@ -126,6 +182,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-bar",
         action="store_true",
         help="Disable the Floating Command Bar and interactive popup UI (pure headless).",
+    )
+    p.add_argument(
+        "--max-batch-actions",
+        type=int,
+        default=None,
+        help=(
+            f"Max actions allowed per batched tool call across act, bg_action, and browser_act "
+            f"(default: {DEFAULT_MAX_BATCH_ACTIONS}; or PRISMDESK_MAX_BATCH_ACTIONS env var)."
+        ),
     )
     p.add_argument(
         "--max-dim",
@@ -180,6 +245,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "doctor":
+        return _run_doctor(raw_argv[1:])
     if raw_argv and raw_argv[0] in ("setup-msrdpex", "download-msrdpex"):
         return _run_setup_msrdpex(raw_argv[1:])
 
@@ -223,6 +290,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[prismdesk] ERROR: {exc}", file=sys.stderr)
         return 2
 
+    raw_exclude_apps: list[str] = []
+    env_ex = os.environ.get("PRISMDESK_EXCLUDE_APPS", "").strip()
+    if env_ex:
+        raw_exclude_apps.append(env_ex)
+    if args.exclude_app:
+        raw_exclude_apps.extend(args.exclude_app)
+
+    try:
+        max_batch_actions = parse_max_batch_actions(args.max_batch_actions)
+    except ValueError as exc:
+        print(f"[prismdesk] ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    start_mode = "guide" if args.guide else ("hands_free" if args.hands_free else "supervised")
+
     rt = PrismDeskRuntime(
         enable_overlay=not args.no_overlay,
         enable_hooks=not args.no_hooks,
@@ -231,10 +313,13 @@ def main(argv: list[str] | None = None) -> int:
         exclude_overlay_from_capture=not args.include_overlay_in_capture,
         capture_visible=capture_vis,
         dry_run=args.dry_run,
-        mode="hands_free" if args.hands_free else "supervised",
+        mode=start_mode,
         cursor_speed=args.cursor_speed,
         default_max_dim=args.max_dim,
         default_format=args.default_format,
+        exclude_apps=raw_exclude_apps if raw_exclude_apps else None,
+        include_default_exclude_apps=not args.no_default_exclude_apps,
+        max_batch_actions=max_batch_actions,
     )
     mcp, _ = create_server(runtime=rt, host=args.host, port=args.port)
 

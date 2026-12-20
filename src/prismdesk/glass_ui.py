@@ -496,7 +496,7 @@ def run_glass_qt_session(controller: Any) -> None:
             self._paused = False
             self._hovered = False
             self._pulse = 0.0
-            self.setToolTip("Click to switch Supervised / Hands-Free")
+            self.setToolTip("Click to cycle Supervised → Guide (no input) → Hands-Free")
 
         def update_state(self, mode: ControlMode, paused: bool) -> None:
             self._mode = mode
@@ -528,6 +528,9 @@ def run_glass_qt_session(controller: Any) -> None:
             elif self._mode == "hands_free":
                 dot = QColor(52, 211, 153)
                 label = "Hands-Free"
+            elif self._mode == "guide":
+                dot = QColor(129, 140, 248)
+                label = "Guide"
             else:
                 dot = QColor(56, 189, 248)
                 label = "Supervised"
@@ -991,12 +994,18 @@ def run_glass_qt_session(controller: Any) -> None:
                 self._accent = QColor(245, 158, 11)
             elif snap.mode == "hands_free":
                 self._accent = QColor(52, 211, 153)
+            elif snap.mode == "guide":
+                self._accent = QColor(129, 140, 248)
             else:
                 self._accent = QColor(56, 189, 248)
             self.update()
 
         def _on_toggle_mode(self) -> None:
-            nxt: ControlMode = "supervised" if controller._mode == "hands_free" else "hands_free"
+            order: tuple[ControlMode, ...] = ("supervised", "guide", "hands_free")
+            try:
+                nxt = order[(order.index(controller._mode) + 1) % len(order)]
+            except ValueError:
+                nxt = "supervised"
             if controller._on_toggle_mode:
                 controller._on_toggle_mode(nxt)
 

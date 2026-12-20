@@ -28,8 +28,9 @@ from prismdesk.overlay import (
 from prismdesk.server import PrismDeskRuntime, create_server
 
 
-def test_version_is_0_2_0():
-    assert __version__ == "0.2.0"
+def test_version_is_at_least_0_2_0():
+    parts = tuple(int(p) for p in __version__.split(".")[:3])
+    assert parts >= (0, 2, 0)
 
 
 def test_multi_agent_overlay_renders_simultaneous_cursors():

@@ -648,6 +648,93 @@ class Win32InputEngine:
             self._release_button(button)
             return
 
+        if atype == "path":
+            raw_pts = action.get("points") or []
+            pts = [(int(p[0]), int(p[1])) for p in raw_pts if isinstance(p, (list, tuple)) and len(p) == 2]
+            if len(pts) < 2:
+                raise ValueError("path action requires at least 2 [x, y] waypoints.")
+            if bool(action.get("closed", False)) and pts[-1] != pts[0]:
+                pts.append(pts[0])
+            button = action.get("button", "left")
+            mode = str(action.get("mode", "stroke")).strip().lower()
+            duration_ms = max(0, int(action.get("duration_ms", 180)))
+            steps_per_seg = max(1, min(30, int(action.get("steps_per_segment", 3))))
+            hud_mode = "hands_free" if (safety is not None and safety.mode == "hands_free") else "acting"
+
+            if mode == "click":
+                # Polygon-tool mode: drag p0 -> p1, then click each subsequent vertex
+                x0, y0 = pts[0]
+                x1, y1 = pts[1]
+                px0, py0 = canonical_to_physical(cs, x0, y0)
+                self._move_pointer_smooth(cs, px0, py0, safety=safety, overlay=overlay)
+                self._sleep_interruptible(12, safety)
+                self._press_button(button)
+                try:
+                    seg_steps = max(2, steps_per_seg)
+                    for s in range(1, seg_steps + 1):
+                        if safety is not None:
+                            reason = safety.check_interrupted()
+                            if reason is not None:
+                                raise InterruptedError_(reason)
+                        t = s / float(seg_steps)
+                        ix = int(round(x0 + (x1 - x0) * t))
+                        iy = int(round(y0 + (y1 - y0) * t))
+                        self._send_inputs([self._make_mouse_move(cs, ix, iy)])
+                        if overlay is not None:
+                            pix, piy = canonical_to_physical(cs, ix, iy)
+                            overlay.set_ai_cursor(pix, piy, mode=hud_mode, add_trail=True)
+                finally:
+                    self._release_button(button)
+                if len(pts) > 2:
+                    per_v_ms = (duration_ms / float(len(pts) - 1)) if duration_ms > 0 else 0.0
+                    for vx, vy in pts[2:]:
+                        if safety is not None:
+                            reason = safety.check_interrupted()
+                            if reason is not None:
+                                raise InterruptedError_(reason)
+                        self._send_inputs([self._make_mouse_move(cs, vx, vy)])
+                        if overlay is not None:
+                            pvx, pvy = canonical_to_physical(cs, vx, vy)
+                            overlay.set_ai_cursor(pvx, pvy, mode=hud_mode, add_trail=True)
+                            overlay.show_click_ripple(pvx, pvy, button=button)
+                        self._press_button(button)
+                        self._sleep_interruptible(10, safety)
+                        self._release_button(button)
+                        if per_v_ms > 10:
+                            self._sleep_interruptible(int(round(per_v_ms - 10)), safety)
+                return
+
+            # Continuous 'stroke' mode: hold button down once and interpolate smoothly through all waypoints
+            x0, y0 = pts[0]
+            px0, py0 = canonical_to_physical(cs, x0, y0)
+            self._move_pointer_smooth(cs, px0, py0, safety=safety, overlay=overlay)
+            self._sleep_interruptible(12, safety)
+            total_steps = max(1, (len(pts) - 1) * steps_per_seg)
+            step_sleep = (duration_ms / float(total_steps)) if duration_ms > 0 else 0.0
+            self._press_button(button)
+            try:
+                self._sleep_interruptible(10, safety)
+                for seg_i in range(len(pts) - 1):
+                    sx, sy = pts[seg_i]
+                    ex, ey = pts[seg_i + 1]
+                    for s in range(1, steps_per_seg + 1):
+                        if safety is not None:
+                            reason = safety.check_interrupted()
+                            if reason is not None:
+                                raise InterruptedError_(reason)
+                        t = s / float(steps_per_seg)
+                        ix = int(round(sx + (ex - sx) * t))
+                        iy = int(round(sy + (ey - sy) * t))
+                        self._send_inputs([self._make_mouse_move(cs, ix, iy)])
+                        if overlay is not None:
+                            pix, piy = canonical_to_physical(cs, ix, iy)
+                            overlay.set_ai_cursor(pix, piy, mode=hud_mode, add_trail=True)
+                        if step_sleep >= 1.0:
+                            self._sleep_interruptible(int(round(step_sleep)), safety)
+            finally:
+                self._release_button(button)
+            return
+
         if atype == "scroll":
             if action.get("x") is not None and action.get("y") is not None:
                 self._send_inputs(

@@ -114,6 +114,18 @@ def _get_process_name(pid: int) -> str:
         _kernel32.CloseHandle(handle)
 
 
+def get_window_process_name(hwnd: int) -> str:
+    """Return executable basename (e.g. '1password.exe') for a Win32 HWND, or '' if unavailable."""
+    if sys.platform != "win32" or not hwnd:
+        return ""
+    try:
+        pid = wt.DWORD(0)
+        _user32.GetWindowThreadProcessId(wt.HWND(int(hwnd)), ctypes.byref(pid))
+        return _get_process_name(int(pid.value))
+    except Exception:
+        return ""
+
+
 def _is_window_cloaked(hwnd: int) -> bool:
     if _dwmapi is None:
         return False

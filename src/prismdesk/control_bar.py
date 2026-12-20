@@ -8,6 +8,7 @@ import gc
 import io
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -22,6 +23,79 @@ from .safety import ControlMode, SafetySnapshot
 
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 _MAX_MJPEG_BUF_BYTES = 8 * 1024 * 1024
+
+_LOCAL_VOICE_COMMANDS: dict[str, tuple[str, Any]] = {
+    # Emergency stop / pause / resume
+    "stop": ("stop_ai", None),
+    "stop ai": ("stop_ai", None),
+    "stop now": ("stop_ai", None),
+    "emergency stop": ("stop_ai", None),
+    "freeze": ("stop_ai", None),
+    "halt": ("stop_ai", None),
+    "pause": ("pause", None),
+    "pause ai": ("pause", None),
+    "pause control": ("pause", None),
+    "resume": ("resume", None),
+    "resume ai": ("resume", None),
+    "resume control": ("resume", None),
+    "continue": ("resume", None),
+    # Overlay & companion UI
+    "clear screen": ("clear_overlays", None),
+    "clear overlay": ("clear_overlays", None),
+    "clear overlays": ("clear_overlays", None),
+    "clear drawings": ("clear_overlays", None),
+    "clear annotations": ("clear_overlays", None),
+    "hide bar": ("set_bar_visible", False),
+    "close bar": ("set_bar_visible", False),
+    "hide command bar": ("set_bar_visible", False),
+    "show pip": ("set_pip_visible", True),
+    "open pip": ("set_pip_visible", True),
+    "show preview": ("set_pip_visible", True),
+    "hide pip": ("set_pip_visible", False),
+    "close pip": ("set_pip_visible", False),
+    "hide preview": ("set_pip_visible", False),
+    # Control modes
+    "guide mode": ("set_mode", "guide"),
+    "switch to guide": ("set_mode", "guide"),
+    "switch to guide mode": ("set_mode", "guide"),
+    "read only mode": ("set_mode", "guide"),
+    "supervised mode": ("set_mode", "supervised"),
+    "switch to supervised": ("set_mode", "supervised"),
+    "switch to supervised mode": ("set_mode", "supervised"),
+    "hands free": ("set_mode", "hands_free"),
+    "hands free mode": ("set_mode", "hands_free"),
+    "switch to hands free": ("set_mode", "hands_free"),
+    "switch to hands free mode": ("set_mode", "hands_free"),
+    # Cursor speed presets
+    "speed fast": ("set_speed", "fast"),
+    "fast speed": ("set_speed", "fast"),
+    "cursor fast": ("set_speed", "fast"),
+    "speed balanced": ("set_speed", "balanced"),
+    "balanced speed": ("set_speed", "balanced"),
+    "normal speed": ("set_speed", "balanced"),
+    "speed slow": ("set_speed", "deliberate"),
+    "slow speed": ("set_speed", "deliberate"),
+    "speed deliberate": ("set_speed", "deliberate"),
+    "deliberate speed": ("set_speed", "deliberate"),
+}
+
+
+def parse_local_voice_command(text: str) -> tuple[str, Any] | None:
+    """Match short, unambiguous local control commands (~0.05 ms, zero LLM round-trip).
+
+    Returns ``(command_name, arg)`` or ``None`` if the text should be forwarded
+    as a normal steering message to the connected AI.
+    """
+    cleaned = re.sub(r"[^a-z0-9\s]+", " ", str(text or "").lower())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return None
+    # Strip optional leading wake word "prism" or "prismdesk"
+    for prefix in ("prismdesk ", "prism "):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix) :].strip()
+            break
+    return _LOCAL_VOICE_COMMANDS.get(cleaned)
 
 
 def _set_tk_capture_excluded(win, exclude: bool = True) -> int:
@@ -724,7 +798,11 @@ class FloatingCommandBar:
         _bind_drag(status_lbl)
 
         def _click_mode():
-            next_mode: ControlMode = "hands_free" if self._mode == "supervised" else "supervised"
+            order: tuple[ControlMode, ...] = ("supervised", "guide", "hands_free")
+            try:
+                next_mode = order[(order.index(self._mode) + 1) % len(order)]
+            except ValueError:
+                next_mode = "supervised"
             if self._on_toggle_mode:
                 self._on_toggle_mode(next_mode)
 
@@ -1214,14 +1292,21 @@ class FloatingCommandBar:
                 bar.configure(bg="#22c55e")
                 status_lbl.configure(text="● HANDS-FREE", fg="#22c55e")
                 pause_btn.configure(text="Pause", bg="#7c2d12", fg="#fed7aa")
+            elif snap.mode == "guide":
+                bar.configure(bg="#818cf8")
+                status_lbl.configure(text="● GUIDE (NO INPUT)", fg="#818cf8")
+                pause_btn.configure(text="Pause", bg="#7c2d12", fg="#fed7aa")
             else:
                 bar.configure(bg="#00d4ff")
                 status_lbl.configure(text="● SUPERVISED", fg="#00d4ff")
                 pause_btn.configure(text="Pause", bg="#7c2d12", fg="#fed7aa")
 
-            mode_btn.configure(
-                text="Switch to Supervised" if snap.mode == "hands_free" else "Switch to Hands-Free"
-            )
+            next_label = {
+                "supervised": "Switch to Guide",
+                "guide": "Switch to Hands-Free",
+                "hands_free": "Switch to Supervised",
+            }.get(snap.mode, "Switch Mode")
+            mode_btn.configure(text=next_label)
             speed_btn.configure(text=f"Speed: {spd.title()}")
 
         def _show_confirm(req: dict[str, Any]):

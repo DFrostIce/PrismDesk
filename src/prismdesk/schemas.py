@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Literal, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, GetJsonSchemaHandler
+from pydantic import BaseModel, ConfigDict, Field, GetJsonSchemaHandler, field_validator
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema
 
@@ -165,6 +165,52 @@ class DragAction(_CleanModel):
     )
 
 
+class PathAction(_CleanModel):
+    """Draw a continuous multi-point stroke (brushes/lasso/curves) or click polygon vertices along canonical waypoints."""
+
+    type: Literal["path"] = Field(..., description="Action type: 'path'.")
+    points: list[list[int]] = Field(
+        ...,
+        min_length=2,
+        max_length=2000,
+        description="Ordered canonical [[x, y], ...] waypoints (2..2000 points).",
+    )
+    button: Button = Field(
+        default="left", description="Mouse button: left|right|middle (default 'left')."
+    )
+    mode: Literal["stroke", "click"] = Field(
+        default="stroke",
+        description=(
+            "'stroke' holds button down continuously across all waypoints (freehand brush/pen/lasso/curves); "
+            "'click' drags p0->p1 then clicks each remaining vertex (Paint/CAD Polygon tools)."
+        ),
+    )
+    closed: bool = Field(
+        default=False,
+        description="Close the path back to points[0] at the end (default false).",
+    )
+    duration_ms: int = Field(
+        default=180,
+        ge=0,
+        le=15000,
+        description="Total path duration ms 0..15000 (default 180; 0=instant).",
+    )
+    steps_per_segment: int = Field(
+        default=3,
+        ge=1,
+        le=30,
+        description="Interpolation steps per segment in 'stroke' mode (default 3).",
+    )
+
+    @field_validator("points")
+    @classmethod
+    def _validate_points(cls, value: list[list[int]]) -> list[list[int]]:
+        for pt in value:
+            if len(pt) != 2:
+                raise ValueError("Each path waypoint must be a 2-element [x, y] pair.")
+        return value
+
+
 class ScrollAction(_CleanModel):
     """Scroll mouse wheel at optional (x, y)."""
 
@@ -278,6 +324,7 @@ Action = Union[
     MouseDownAction,
     MouseUpAction,
     DragAction,
+    PathAction,
     ScrollAction,
     TypeAction,
     KeypressAction,

@@ -37,6 +37,121 @@ def get_default_image_format() -> ImageFormat:
 
 DEFAULT_IMAGE_FORMAT: ImageFormat = get_default_image_format()
 
+DEFAULT_SENSITIVE_APPS: tuple[str, ...] = (
+    "1password.exe",
+    "bitwarden.exe",
+    "keepass.exe",
+    "keepassxc.exe",
+    "dashlane.exe",
+    "enpass.exe",
+    "nordpass.exe",
+    "protonpass.exe",
+    "lastpass.exe",
+)
+
+
+def parse_exclude_apps(
+    spec: str | list[str] | set[str] | None = None,
+    *,
+    include_defaults: bool = True,
+) -> set[str]:
+    """Parse a comma-separated string or list of process names to mask from screenshots.
+
+    Pass ``"none"`` to disable all automatic sensitive-app masking.
+    """
+    out: set[str] = set(DEFAULT_SENSITIVE_APPS) if include_defaults else set()
+    if spec is None:
+        return out
+    if isinstance(spec, str):
+        raw_items = [spec]
+    else:
+        raw_items = [str(item) for item in spec]
+    tokens: list[str] = []
+    for item in raw_items:
+        for part in item.split(","):
+            t = part.strip().lower()
+            if t:
+                tokens.append(t)
+    for tok in tokens:
+        if tok in ("none", "off", "disable"):
+            out.clear()
+        elif tok in ("defaults", "default"):
+            out.update(DEFAULT_SENSITIVE_APPS)
+        else:
+            name = os.path.basename(tok)
+            if not name.endswith(".exe"):
+                name = f"{name}.exe"
+            out.add(name)
+    return out
+
+
+def matches_excluded_app(process_name: str, excluded: set[str]) -> bool:
+    """Return True if ``process_name`` matches any entry in ``excluded``."""
+    if not excluded or not process_name:
+        return False
+    norm = os.path.basename(str(process_name).strip().lower())
+    if not norm:
+        return False
+    if norm in excluded:
+        return True
+    if not norm.endswith(".exe") and f"{norm}.exe" in excluded:
+        return True
+    return False
+
+
+def mask_excluded_regions(
+    img: Image.Image, rects: list[tuple[int, int, int, int, str]] | None
+) -> int:
+    """Paint opaque dark privacy masks over sensitive-app window rectangles in-place.
+
+    Each rect is ``(x, y, width, height, label)`` in ``img`` pixel coordinates.
+    Returns the number of regions masked.
+    """
+    if not rects:
+        return 0
+    draw = ImageDraw.Draw(img)
+    iw, ih = img.size
+    masked = 0
+    for rx, ry, rw, rh, label in rects:
+        x1 = max(0, int(rx))
+        y1 = max(0, int(ry))
+        x2 = min(iw, int(rx + rw))
+        y2 = min(ih, int(ry + rh))
+        if x2 - x1 < 4 or y2 - y1 < 4:
+            continue
+        draw.rectangle((x1, y1, x2, y2), fill=(11, 17, 32), outline=(245, 158, 11), width=2)
+        if (x2 - x1) >= 90 and (y2 - y1) >= 28:
+            tag = f"REDACTED  |  {label[:28]}" if label else "REDACTED"
+            cx = (x1 + x2) // 2
+            cy = (y1 + y2) // 2
+            font = None
+            try:
+                from PIL import ImageFont
+
+                for fname in ("segoeuib.ttf", "segoeui.ttf", "arialbd.ttf"):
+                    try:
+                        font = ImageFont.truetype(fname, 13)
+                        break
+                    except Exception:
+                        continue
+            except Exception:
+                font = None
+            try:
+                tb = draw.textbbox((0, 0), tag, font=font)
+                tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            except Exception:
+                tw, th = len(tag) * 7, 14
+            draw.rounded_rectangle(
+                (cx - tw // 2 - 14, cy - th // 2 - 7, cx + tw // 2 + 14, cy + th // 2 + 7),
+                radius=6,
+                fill=(20, 30, 48),
+                outline=(245, 158, 11),
+                width=1,
+            )
+            draw.text((cx - tw // 2, cy - th // 2 - 2), tag, fill=(251, 191, 36), font=font)
+        masked += 1
+    return masked
+
 
 @dataclass(frozen=True)
 class CapturedFrame:
@@ -462,11 +577,17 @@ class CaptureEngine:
         mark_y: int | None = None,
         diff_only: bool = False,
         diff_key: str | None = None,
+        redact_rects: list[tuple[int, int, int, int, str]] | None = None,
     ) -> tuple[CapturedFrame, dict[str, object]] | CapturedFrame:
-        """Capture the target CoordSpace, resize quickly to canonical dimensions, annotate, and encode."""
+        """Capture the target CoordSpace, resize quickly to canonical dimensions, redact, annotate, and encode."""
         t0 = time.perf_counter()
         needs_resize = (cs.physical_width, cs.physical_height) != (cs.canonical_width, cs.canonical_height)
-        needs_draw = bool((grid and grid >= 20) or (include_cursor and cursor_canonical is not None) or (mark_x is not None and mark_y is not None))
+        needs_draw = bool(
+            redact_rects
+            or (grid and grid >= 20)
+            or (include_cursor and cursor_canonical is not None)
+            or (mark_x is not None and mark_y is not None)
+        )
         img, backend = self._grab_region_pil(
             cs.origin_x,
             cs.origin_y,
@@ -481,6 +602,10 @@ class CaptureEngine:
                 (cs.canonical_width, cs.canonical_height), Image.Resampling.BILINEAR
             )
         t_cap = time.perf_counter()
+
+        # Redact sensitive apps BEFORE diffing, annotating, or encoding
+        if redact_rects:
+            mask_excluded_regions(img, redact_rects)
 
         if grid and grid >= 20:
             _draw_grid(img, spacing=grid)
@@ -522,6 +647,7 @@ class CaptureEngine:
         fmt: ImageFormat = DEFAULT_IMAGE_FORMAT,
         quality: int = 88,
         max_dim: int = 1280,
+        redact_rects: list[tuple[int, int, int, int, str]] | None = None,
     ) -> tuple[CapturedFrame, dict[str, int]]:
         """Capture a native-resolution physical crop corresponding to a canonical rectangle."""
         t0 = time.perf_counter()
@@ -552,6 +678,18 @@ class CaptureEngine:
                 (max(1, int(round(img.width * scale))), max(1, int(round(img.height * scale)))),
                 Image.Resampling.LANCZOS,
             )
+        if redact_rects:
+            # Map canonical redaction rects into cropped image pixel coordinates
+            sx = img.width / float(max(1, width))
+            sy = img.height / float(max(1, height))
+            mapped: list[tuple[int, int, int, int, str]] = []
+            for rx, ry, rw, rh, lbl in redact_rects:
+                mx1 = int(round((rx - x) * sx))
+                my1 = int(round((ry - y) * sy))
+                mw = int(round(rw * sx))
+                mh = int(round(rh * sy))
+                mapped.append((mx1, my1, mw, mh, lbl))
+            mask_excluded_regions(img, mapped)
         t_cap = time.perf_counter()
         data, mime = encode_image(img, fmt=fmt, quality=quality)
         t_enc = time.perf_counter()

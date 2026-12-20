@@ -533,7 +533,7 @@ def background_window_batch(
     pace_ms: int = 0,
     abort_check: Any | None = None,
 ) -> dict[str, Any]:
-    """Execute 1..100 zero-steal background window actions in a single MCP round-trip."""
+    """Execute 1..4000 zero-steal background window actions in a single MCP round-trip."""
     t0 = time.perf_counter()
     pace_s = max(0.0, min(2.0, int(pace_ms) / 1000.0))
     completed = 0

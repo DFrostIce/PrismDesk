@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hmac
 import json
+import os
 import threading
 import time
 from collections import deque
@@ -25,8 +26,14 @@ from .background_win import (
     capture_window_background,
 )
 from .browser_cdp import BackgroundBrowserCDP
-from .capture import CaptureEngine, DEFAULT_IMAGE_FORMAT, ImageFormat
-from .control_bar import FloatingCommandBar
+from .capture import (
+    CaptureEngine,
+    DEFAULT_IMAGE_FORMAT,
+    ImageFormat,
+    matches_excluded_app,
+    parse_exclude_apps,
+)
+from .control_bar import FloatingCommandBar, parse_local_voice_command
 from .coordination import ResourceLockManager, TaskLedger
 from .remote_target import (
     DEFAULT_CHILD_PORT,
@@ -76,6 +83,7 @@ from .windows_wm import (
     get_cursor_info,
     get_cursor_pos,
     get_foreground_window_info,
+    get_window_process_name,
     list_windows as wm_list_windows,
 )
 
@@ -169,6 +177,30 @@ SettleMsParam = Annotated[
 ]
 
 
+DEFAULT_MAX_BATCH_ACTIONS = 4000
+MAX_ALLOWED_BATCH_ACTIONS = 100000
+
+
+def parse_max_batch_actions(value: int | str | None = None) -> int:
+    """Resolve configurable max batch size (CLI -> PRISMDESK_MAX_BATCH_ACTIONS -> 4000)."""
+    raw = value
+    if raw is None:
+        env_raw = os.environ.get("PRISMDESK_MAX_BATCH_ACTIONS", "").strip()
+        if env_raw:
+            raw = env_raw
+    if raw is None:
+        return DEFAULT_MAX_BATCH_ACTIONS
+    try:
+        parsed = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid max_batch_actions value: {raw!r}") from exc
+    if parsed < 1 or parsed > MAX_ALLOWED_BATCH_ACTIONS:
+        raise ValueError(
+            f"max_batch_actions must be between 1 and {MAX_ALLOWED_BATCH_ACTIONS} (got {parsed})."
+        )
+    return parsed
+
+
 class PrismDeskRuntime:
     """Owns DXGI capture, Win32 input, UIA, safety hooks, screen overlay, and Floating Command Bar."""
 
@@ -185,10 +217,17 @@ class PrismDeskRuntime:
         cursor_speed: CursorSpeedPreset = "balanced",
         default_max_dim: int = DEFAULT_MAX_DIM,
         default_format: ImageFormat = DEFAULT_IMAGE_FORMAT,
+        exclude_apps: str | list[str] | set[str] | None = None,
+        include_default_exclude_apps: bool = True,
+        max_batch_actions: int | None = None,
     ) -> None:
         ensure_dpi_aware()
         self.default_max_dim = default_max_dim
         self.default_format: ImageFormat = default_format
+        self.max_batch_actions: int = parse_max_batch_actions(max_batch_actions)
+        self._exclude_apps: set[str] = parse_exclude_apps(
+            exclude_apps, include_defaults=include_default_exclude_apps
+        )
         self.capture = CaptureEngine()
         self.input_engine = Win32InputEngine(dry_run=dry_run, cursor_speed=cursor_speed)
         self._browsers_lock = threading.RLock()
@@ -362,6 +401,46 @@ class PrismDeskRuntime:
         cleaned = text.strip()
         if not cleaned:
             return
+        # Intercept unambiguous ~1 ms local voice/bar control shortcuts without an LLM round-trip
+        local_cmd = parse_local_voice_command(cleaned)
+        if local_cmd is not None:
+            cmd, arg = local_cmd
+            if cmd == "stop_ai":
+                self.safety.trigger_interrupt("user_voice_stop", pause=True)
+                self.control_bar.set_ai_status("error", "Instant command: Stopped & paused")
+                return
+            if cmd == "pause":
+                self.safety.trigger_interrupt("user_voice_pause", pause=True)
+                self.control_bar.set_ai_status("error", "Instant command: Paused")
+                return
+            if cmd == "resume":
+                self.safety.resume()
+                self.control_bar.set_ai_status("done", "Instant command: Resumed control")
+                return
+            if cmd == "clear_overlays":
+                self.overlay.clear_annotations()
+                self.control_bar.set_ai_status("done", "Instant command: Cleared overlays")
+                return
+            if cmd == "set_bar_visible":
+                self.control_bar.set_bar_visible(bool(arg))
+                return
+            if cmd == "set_pip_visible":
+                self.control_bar.set_pip_visible(bool(arg))
+                self.control_bar.set_ai_status(
+                    "done", f"Instant command: {'Shown' if arg else 'Hidden'} PiP"
+                )
+                return
+            if cmd == "set_mode" and arg in ("supervised", "guide", "hands_free"):
+                snap = self.safety.set_mode(arg)
+                self.control_bar.sync_state(snap, self.input_engine.cursor_speed)
+                self.control_bar.set_ai_status("done", f"Instant command: Mode -> {arg}")
+                return
+            if cmd == "set_speed" and arg in ("fast", "balanced", "deliberate"):
+                self.input_engine.set_cursor_speed(arg)
+                self.control_bar.sync_state(self.safety.snapshot(), arg)
+                self.control_bar.set_ai_status("done", f"Instant command: Speed -> {arg}")
+                return
+
         active = self.safety.is_batch_active()
         self.safety.push_user_message(text=cleaned, source=source, interrupt_batch=active)
         if active or self.safety.has_active_listener():
@@ -413,8 +492,54 @@ class PrismDeskRuntime:
             self.overlay.set_hud_status(
                 "paused", f"Paused ({reason}) — Ctrl+Alt+Shift+R to resume"
             )
+        elif snap.mode == "guide" and not snap.active_batch:
+            self.overlay.set_hud_status(
+                "guide", "Guide mode (read-only) — visual highlights only"
+            )
         elif not snap.active_batch:
             self.overlay.set_hud_status("idle", "")
+
+    def _guide_mode_error_text(self, action_name: str) -> TextContent:
+        return self._text(
+            {
+                "ok": False,
+                "action": action_name,
+                "guide_mode": True,
+                "reason": "guide_mode_read_only",
+                "message": (
+                    "PrismDesk is in Guide mode (read-only visual guidance; input injection is disabled). "
+                    "Use overlay_draw to highlight, point, or explain where the user should act, "
+                    "or request set_control_mode(mode='supervised')."
+                ),
+                **self._timing_meta(mark_action=False),
+            }
+        )
+
+    def set_exclude_apps(
+        self, spec: str | list[str] | set[str] | None, *, include_defaults: bool = False
+    ) -> list[str]:
+        self._exclude_apps = parse_exclude_apps(spec, include_defaults=include_defaults)
+        return sorted(self._exclude_apps)
+
+    def _get_redact_rects(self, cs: CoordSpace) -> list[tuple[int, int, int, int, str]]:
+        """Find canonical rects of visible windows matching ``self._exclude_apps`` for capture masking."""
+        if not self._exclude_apps:
+            return []
+        try:
+            wins = wm_list_windows(
+                cs, include_minimized=False, exclude_hwnds=self._excluded_hwnds()
+            )
+        except Exception:
+            return []
+        rects: list[tuple[int, int, int, int, str]] = []
+        for w in wins:
+            proc = str(w.get("process") or "")
+            if matches_excluded_app(proc, self._exclude_apps):
+                r = w.get("rect") or {}
+                rw, rh = int(r.get("width", 0)), int(r.get("height", 0))
+                if rw >= 4 and rh >= 4:
+                    rects.append((int(r.get("x", 0)), int(r.get("y", 0)), rw, rh, proc))
+        return rects
 
     def _paused_error_text(self, action_name: str, reason: str | None) -> TextContent:
         return self._text(
@@ -502,6 +627,7 @@ class PrismDeskRuntime:
         px, py = get_cursor_pos()
         cx, cy = physical_to_canonical(cs, px, py)
 
+        redact_rects = self._get_redact_rects(cs)
         cap_out = self.capture.capture_screenshot(
             cs=cs,
             monitors=monitors,
@@ -514,6 +640,7 @@ class PrismDeskRuntime:
             mark_y=mark_y,
             diff_only=diff_only,
             diff_key=f"desktop:{cs.monitor_index}:{cs.canonical_width}x{cs.canonical_height}",
+            redact_rects=redact_rects,
         )
         frame, diff_meta = cap_out if isinstance(cap_out, tuple) else (cap_out, None)
         meta: dict[str, Any] = {
@@ -532,6 +659,8 @@ class PrismDeskRuntime:
             "safety": self.safety.snapshot().to_dict(),
             **self._timing_meta(mark_action=False),
         }
+        if redact_rects:
+            meta["redacted_apps"] = sorted({r[4] for r in redact_rects})
         if diff_meta is not None and diff_only:
             meta["diff"] = diff_meta
         return [
@@ -557,6 +686,7 @@ class PrismDeskRuntime:
     ) -> list[ImageContent | TextContent]:
         self.start()
         cs, monitors = self._build_space(monitor, max_dim)
+        redact_rects = self._get_redact_rects(cs)
         frame, crop_meta = self.capture.capture_zoom(
             cs=cs,
             x=x,
@@ -567,6 +697,7 @@ class PrismDeskRuntime:
             fmt=fmt,
             quality=quality,
             max_dim=crop_max_dim,
+            redact_rects=redact_rects,
         )
         meta: dict[str, Any] = {
             "coord_space": cs.to_dict(),
@@ -582,6 +713,8 @@ class PrismDeskRuntime:
             },
             **self._timing_meta(mark_action=False),
         }
+        if redact_rects:
+            meta["redacted_apps"] = sorted({r[4] for r in redact_rects})
         return [
             ImageContent(
                 type="image",
@@ -605,6 +738,9 @@ class PrismDeskRuntime:
         diff_only: bool = False,
     ) -> list[ImageContent | TextContent]:
         self.start()
+        if self.safety.mode == "guide":
+            if any(str(a.get("type", "")).lower() != "wait" for a in action_dicts):
+                return [self._guide_mode_error_text("act")]
         cs, monitors = self._build_space(monitor, max_dim)
 
         before_thumb = None
@@ -659,6 +795,7 @@ class PrismDeskRuntime:
             cursor_canonical=(cx, cy),
             diff_only=diff_only,
             diff_key=f"desktop:{cs.monitor_index}:{cs.canonical_width}x{cs.canonical_height}",
+            redact_rects=self._get_redact_rects(cs),
         )
         frame, diff_meta = cap_out if isinstance(cap_out, tuple) else (cap_out, None)
         meta["image"] = {
@@ -698,6 +835,8 @@ class PrismDeskRuntime:
                 "active_annotations": self.overlay.active_annotation_count(),
                 "capture_visible": self.capture_visible_dict(),
             },
+            "exclude_apps": sorted(self._exclude_apps),
+            "max_batch_actions": self.max_batch_actions,
             **self._timing_meta(mark_action=False, drain_messages=drain_messages),
         }
         return [self._text(payload)]
@@ -728,6 +867,8 @@ class PrismDeskRuntime:
         max_dim: int,
     ) -> list[TextContent]:
         self.start()
+        if self.safety.mode == "guide":
+            return [self._guide_mode_error_text("focus_window")]
         paused, reason = self.safety.is_paused()
         if paused:
             return [
@@ -765,6 +906,8 @@ class PrismDeskRuntime:
 
     def _clipboard_sync(self, action: ClipboardAction, text: str) -> list[TextContent]:
         self.start()
+        if self.safety.mode == "guide" and action != "get":
+            return [self._guide_mode_error_text(f"clipboard.{action}")]
         paused, reason = self.safety.is_paused()
         if paused:
             return [self._paused_error_text(f"clipboard.{action}", reason)]
@@ -919,6 +1062,22 @@ class PrismDeskRuntime:
         self, hwnd: int, fmt: ImageFormat, quality: int, max_dim: int, diff_only: bool = False
     ) -> list[ImageContent | TextContent]:
         self.start()
+        proc = get_window_process_name(hwnd)
+        if self._exclude_apps and matches_excluded_app(proc, self._exclude_apps):
+            return [
+                self._text(
+                    {
+                        "ok": False,
+                        "hwnd": hwnd,
+                        "process": proc,
+                        "reason": "app_excluded",
+                        "message": (
+                            f"Window '{proc}' is excluded from capture by exclude_apps privacy mask."
+                        ),
+                        **self._timing_meta(mark_action=False),
+                    }
+                )
+            ]
         try:
             frame, meta = capture_window_background(
                 hwnd=hwnd,
@@ -991,6 +1150,8 @@ class PrismDeskRuntime:
         agent_id: str | None = None,
     ) -> list[ImageContent | TextContent]:
         self.start()
+        if self.safety.mode == "guide":
+            return [self._guide_mode_error_text(f"bg_action.{action}")]
         t0 = time.perf_counter()
         paused, reason = self.safety.is_paused()
         if paused:
@@ -1082,26 +1243,34 @@ class PrismDeskRuntime:
                 self.locks.release(res_key, owner=agent_id)
 
         if res.get("ok") and self.control_bar.enabled:
-            try:
-                time.sleep(0.05)
-                p_frame, p_meta = capture_window_background(
-                    hwnd=hwnd, fmt="jpeg", quality=75, max_dim=960
-                )
-                cxy = (int(x), int(y)) if (x is not None and y is not None) else None
-                self.control_bar.update_pip(
-                    image_bytes=p_frame.data,
-                    source_label=f"BG WINDOW (hwnd {hwnd})",
-                    action_text=desc,
-                    cursor_xy=cxy,
-                    source_size=(p_meta["window_width"], p_meta["window_height"]),
-                    clicked=(action == "click_pos"),
-                )
-            except Exception:
+            proc_bg = get_window_process_name(hwnd)
+            if self._exclude_apps and matches_excluded_app(proc_bg, self._exclude_apps):
                 self.control_bar.update_pip(
                     image_bytes=None,
-                    source_label=f"BG WINDOW (hwnd {hwnd})",
+                    source_label=f"BG WINDOW (redacted: {proc_bg})",
                     action_text=desc,
                 )
+            else:
+                try:
+                    time.sleep(0.05)
+                    p_frame, p_meta = capture_window_background(
+                        hwnd=hwnd, fmt="jpeg", quality=75, max_dim=960
+                    )
+                    cxy = (int(x), int(y)) if (x is not None and y is not None) else None
+                    self.control_bar.update_pip(
+                        image_bytes=p_frame.data,
+                        source_label=f"BG WINDOW (hwnd {hwnd})",
+                        action_text=desc,
+                        cursor_xy=cxy,
+                        source_size=(p_meta["window_width"], p_meta["window_height"]),
+                        clicked=(action == "click_pos"),
+                    )
+                except Exception:
+                    self.control_bar.update_pip(
+                        image_bytes=None,
+                        source_label=f"BG WINDOW (hwnd {hwnd})",
+                        action_text=desc,
+                    )
 
         if not screenshot or not res.get("ok"):
             return [self._text({**res, **self._timing_meta(mark_action=True)})]
@@ -1128,6 +1297,8 @@ class PrismDeskRuntime:
         agent_id: str | None = None,
     ) -> list[ImageContent | TextContent]:
         self.start()
+        if self.safety.mode == "guide":
+            return [self._guide_mode_error_text("browser_open")]
         t0 = time.perf_counter()
         paused, reason = self.safety.is_paused()
         if paused:
@@ -1339,6 +1510,8 @@ class PrismDeskRuntime:
                 )
             ]
         if action not in ("close", "list_tabs"):
+            if self.safety.mode == "guide":
+                return [self._guide_mode_error_text(f"browser_act.{action}")]
             paused, reason = self.safety.is_paused()
             if paused:
                 return [self._paused_error_text(f"browser_act.{action}", reason)]
@@ -1541,6 +1714,8 @@ class PrismDeskRuntime:
             "install_child_autostart",
             "call",
         ):
+            if self.safety.mode == "guide":
+                return [self._guide_mode_error_text(f"remote_target.{action}")]
             paused, reason = self.safety.is_paused()
             if paused:
                 return [self._paused_error_text(f"remote_target.{action}", reason)]
@@ -1703,6 +1878,8 @@ class PrismDeskRuntime:
         max_dim: int,
     ) -> list[ImageContent | TextContent]:
         self.start()
+        if self.safety.mode == "guide":
+            return [self._guide_mode_error_text("click_element")]
         cs, _monitors = self._build_space(monitor, max_dim)
         matches = find_ui_elements(
             cs=cs,
@@ -2026,9 +2203,37 @@ class PrismDeskRuntime:
         show_bar: bool | None,
         show_pip: bool | None = None,
         capture_visible: str | None = None,
+        exclude_apps: str | None = None,
     ) -> list[TextContent]:
         self.start()
         if (
+            self.safety.mode == "guide"
+            and mode in ("supervised", "hands_free")
+            and self.control_bar.enabled
+        ):
+            target_label = "Hands-Free autonomous" if mode == "hands_free" else "Supervised"
+            conf = self.control_bar.request_confirmation(
+                title=f"Leave Read-Only Guide Mode -> {target_label}",
+                description=(
+                    f"AI requested to switch from read-only Guide mode to {target_label} mode, "
+                    "which re-enables mouse & keyboard input injection."
+                ),
+                timeout_ms=15000,
+            )
+            if not conf.get("approved"):
+                return [
+                    self._text(
+                        {
+                            "ok": False,
+                            "approved": False,
+                            "reason": conf.get("reason", "denied"),
+                            "mode": self.safety.mode,
+                            "safety": self.safety.snapshot().to_dict(),
+                            **self._timing_meta(mark_action=False),
+                        }
+                    )
+                ]
+        elif (
             mode == "hands_free"
             and self.safety.mode != "hands_free"
             and self.control_bar.enabled
@@ -2069,6 +2274,12 @@ class PrismDeskRuntime:
             self.control_bar.set_pip_visible(show_pip)
         if capture_visible is not None:
             self.set_capture_visibility(capture_visible)
+        if exclude_apps is not None:
+            low_ex = exclude_apps.strip().lower()
+            if low_ex in ("defaults", "default"):
+                self.set_exclude_apps(None, include_defaults=True)
+            else:
+                self.set_exclude_apps(exclude_apps, include_defaults=False)
 
         self.control_bar.sync_state(snap, self.input_engine.cursor_speed)
         return [
@@ -2080,6 +2291,7 @@ class PrismDeskRuntime:
                     "keep_awake": snap.keep_awake,
                     "pip_visible": self.control_bar.pip_visible,
                     "capture_visible": self.capture_visible_dict(),
+                    "exclude_apps": sorted(self._exclude_apps),
                     "safety": snap.to_dict(),
                     **self._timing_meta(mark_action=False),
                 }
@@ -2106,6 +2318,8 @@ class PrismDeskRuntime:
         cooldown_ms: int = 80,
     ) -> list[ImageContent | TextContent]:
         self.start()
+        if self.safety.mode == "guide" and on_trigger:
+            return [self._guide_mode_error_text("watch_screen.on_trigger")]
         cs, monitors = self._build_space(monitor, max_dim)
         roi = (int(region[0]), int(region[1]), int(region[2]), int(region[3])) if (region and len(region) == 4) else None
         rgb = _parse_hex_rgb(target_color)
@@ -2187,6 +2401,7 @@ class PrismDeskRuntime:
         if not return_screenshot:
             return [self._text(meta)]
 
+        redact_rects = self._get_redact_rects(cs)
         rect = watch_res.get("changed_rect")
         if crop_to_change and isinstance(rect, dict) and rect["width"] >= 20 and rect["height"] >= 20:
             # Pad changed region slightly for visual context
@@ -2196,7 +2411,15 @@ class PrismDeskRuntime:
             rw = min(cs.canonical_width - rx, rect["width"] + 2 * pad)
             rh = min(cs.canonical_height - ry, rect["height"] + 2 * pad)
             frame, crop_meta = self.capture.capture_zoom(
-                cs=cs, x=rx, y=ry, width=rw, height=rh, monitors=monitors, fmt=fmt, quality=quality
+                cs=cs,
+                x=rx,
+                y=ry,
+                width=rw,
+                height=rh,
+                monitors=monitors,
+                fmt=fmt,
+                quality=quality,
+                redact_rects=redact_rects,
             )
             meta["crop"] = crop_meta
         else:
@@ -2209,7 +2432,10 @@ class PrismDeskRuntime:
                 quality=quality,
                 include_cursor=True,
                 cursor_canonical=(cx, cy),
+                redact_rects=redact_rects,
             )
+        if redact_rects:
+            meta["redacted_apps"] = sorted({r[4] for r in redact_rects})
         meta["image"] = {
             "format": frame.format,
             "width": frame.width,
@@ -2232,6 +2458,8 @@ class PrismDeskRuntime:
         self, target: str, args: list[str] | None
     ) -> list[TextContent]:
         self.start()
+        if self.safety.mode == "guide":
+            return [self._guide_mode_error_text("launch_app")]
         paused, reason = self.safety.is_paused()
         if paused:
             return [
@@ -2422,13 +2650,13 @@ def create_server(
         instructions=(
             "PrismDesk is a universal Windows desktop control & visual guidance MCP server with ZERO-INTERFERENCE background backends and parallel multi-agent coordination.\n"
             "AUTOMATIC BACKEND SELECTION (always pick the least intrusive backend so the user can keep using their mouse/keyboard!):\n"
-            "1. WEB / BROWSER TASKS -> Use `browser_open`, `browser_dom`, `browser_act`, `browser_screenshot` (runs Chrome/Edge via CDP with a completely independent virtual cursor + live push screencast PiP; pass distinct `session_id` values to run multiple parallel browsers simultaneously—with `headless=False`, PrismDesk auto-tiles them on the desktop and renders simultaneous color-coded AI cursors + trails; use `browser_act(action='batch', actions=[...])` with `if_exists`, `wait_and_click`, `fill_form`, `wait_for`, `action='reflex'`, `action='list_sessions'`, and `action='close'` when finished).\n"
+            "1. WEB / BROWSER TASKS -> Use `browser_open`, `browser_dom`, `browser_act`, `browser_screenshot` (runs Chrome/Edge via CDP with a completely independent virtual cursor + live push screencast PiP; pass distinct `session_id` values to run multiple parallel browsers simultaneously—with `headless=False`, PrismDesk auto-tiles them on the desktop and renders simultaneous color-coded AI cursors + trails; use `browser_act(action='batch', actions=[...])` up to 4000 steps with `if_exists`, `wait_and_click`, `fill_form`, `wait_for`, `action='reflex'`, `action='list_sessions'`, and `action='close'` when finished).\n"
             "2. BACKGROUND NATIVE WINDOWS APPS -> Use `list_windows` -> `bg_screenshot(hwnd, diff_only=...)` + `bg_action(hwnd, action='batch', actions=[...], agent_id=...)` (PrintWindow + UIA Invoke/Value/Toggle/Select + PostMessageW — ZERO cursor movement and ZERO focus stealing, with live virtual cursor projection when `agent_id` is set).\n"
             "3. ISOLATED FULL WINDOWS DESKTOP (Native Windows Child Session, Sandbox, or VM) -> Call `remote_target(action='launch_child_session')` to open and auto-connect to a native Windows Child Session (100% independent cursor/focus on the same PC with zero VM overhead; run `prismdesk setup-msrdpex` or `remote_target(action='setup_msrdpex')` once to install verified Devolutions MsRdpEx), then proxy any tool via `remote_target(action='call', tool_name=..., arguments=...)`.\n"
-            "4. LIVE FOREGROUND DESKTOP -> Use `screenshot(diff_only=...)`, `inspect_ui`, `click_element`, `act` (supports `wait_for_change` and UIA `click_element` right inside batches!), `overlay_draw` when helping directly on the user's active screen.\n"
+            "4. LIVE FOREGROUND DESKTOP -> Use `screenshot(diff_only=...)`, `inspect_ui`, `click_element`, `act` (supports `path` continuous strokes/polygons, `wait_for_change`, and UIA `click_element` right inside batches up to the configured `max_batch_actions`), `overlay_draw` when helping directly on the user's active screen.\n"
             "5. PARALLEL MULTI-AGENT COORDINATION & AUDIT -> Use `resource_lock` to acquire cross-process leases on shared targets (`foreground`, `hwnd:<id>`, `cdp:<session_id>`, `file:<path>`) so parallel agents never clobber each other; pass `agent_id` on `confirm_action` so concurrent approvals batch cleanly into one Approval Tray; use `task_record` (`start`/`log`/`finish`/`get`/`list`/`export_html`) to produce verifiable per-task JSON + HTML audit records (goal, steps, files touched, verification, cost).\n"
             "- Use `watch_screen` at up to 60 Hz (`poll_ms=16`) with optional `region`, `target_color`, and `on_trigger` actions for instant local desktop reflexes without LLM round-trip latency.\n"
-            "- Before destructive actions in supervised mode, call `confirm_action`. For unattended runs, use `set_control_mode(mode='hands_free')`.\n"
+            "- Control modes: `supervised` (human-takeover pause + confirmations), `guide` (read-only visual coaching: AI can see and draw `overlay_draw` guides, but all clicks/keys/launches are blocked), and `hands_free` (unattended autonomous). Sensitive apps (e.g. password managers) are automatically redacted from captures via `exclude_apps`.\n"
             "- Always check `user_messages` in tool responses (live redirects from the `Ctrl+Alt+Space` Floating Command Bar)."
         ),
         host=host,
@@ -2498,17 +2726,20 @@ def create_server(
                         cs, mons = await anyio.to_thread.run_sync(rt._build_space, monitor, max_dim)
                         px, py = await anyio.to_thread.run_sync(get_cursor_pos)
                         cx, cy = physical_to_canonical(cs, px, py)
+                        redact_rects = await anyio.to_thread.run_sync(rt._get_redact_rects, cs)
                         frame = await anyio.to_thread.run_sync(
-                            rt.capture.capture_screenshot,
-                            cs,
-                            mons,
-                            "jpeg",
-                            quality,
-                            True,
-                            (cx, cy),
-                            0,
-                            None,
-                            None,
+                            lambda: rt.capture.capture_screenshot(
+                                cs=cs,
+                                monitors=mons,
+                                fmt="jpeg",
+                                quality=quality,
+                                include_cursor=True,
+                                cursor_canonical=(cx, cy),
+                                grid=0,
+                                mark_x=None,
+                                mark_y=None,
+                                redact_rects=redact_rects,
+                            )
                         )
                         yield (
                             b"--frame\r\nContent-Type: image/jpeg\r\n"
@@ -2637,10 +2868,23 @@ def create_server(
             async def capture_loop():
                 deadline = time.monotonic() + duration_s
                 seq = 0
+                last_redact_ts = 0.0
+                cached_redact: list[tuple[int, int, int, int, str]] = []
                 while time.monotonic() < deadline:
                     started = time.monotonic()
+                    if started - last_redact_ts >= 0.4:
+                        cached_redact = await anyio.to_thread.run_sync(rt._get_redact_rects, cs)
+                        last_redact_ts = started
                     frame, _ = await anyio.to_thread.run_sync(
-                        rt.capture.capture_zoom, cs, *region, monitors, "jpeg", 86, crop_max_dim
+                        lambda: rt.capture.capture_zoom(
+                            cs,
+                            *region,
+                            monitors=monitors,
+                            fmt="jpeg",
+                            quality=86,
+                            max_dim=crop_max_dim,
+                            redact_rects=cached_redact,
+                        )
                     )
                     seq += 1
                     frames.append((seq, round(started * 1000), frame.data))
@@ -2834,8 +3078,11 @@ def create_server(
         actions: list[Action] = Field(
             ...,
             min_length=1,
-            max_length=50,
-            description="Ordered batch of 1..50 desktop actions to execute in one fast round-trip.",
+            max_length=rt.max_batch_actions,
+            description=(
+                f"Ordered batch of 1..{rt.max_batch_actions} desktop actions (including continuous `path` strokes/polygons) "
+                "to execute in one fast round-trip (interruptible at any step by mouse takeover, Double-Esc, or Stop)."
+            ),
         ),
         monitor: MonitorParam = None,
         screenshot: ActionScreenshotParam = False,
@@ -2852,7 +3099,7 @@ def create_server(
             description="When screenshot=true, crop to only the changed region since the previous screenshot to cut vision tokens 3-5x.",
         ),
     ) -> list[ImageContent | TextContent]:
-        """Execute 1-50 batched mouse/keyboard/wait_for_change/click_element actions with smooth cursor motion, RELEASE_ALL, and user-takeover abort."""
+        """Execute batched mouse/keyboard/path/wait_for_change/click_element actions with smooth cursor motion, RELEASE_ALL, and user-takeover abort."""
         dicts = [a.model_dump(exclude_none=True) for a in actions]
         return await anyio.to_thread.run_sync(
             rt._run_actions_sync,
@@ -3207,7 +3454,7 @@ def create_server(
     async def set_control_mode(
         mode: Optional[ControlMode] = Field(
             default=None,
-            description="'supervised' (mouse takeover + confirmations) or 'hands_free' (unattended autonomous + keep-awake).",
+            description="'supervised' (mouse takeover + confirmations), 'guide' (read-only visual annotations only; input injection blocked), or 'hands_free' (unattended autonomous + keep-awake).",
         ),
         cursor_speed: Optional[CursorSpeedPreset] = Field(
             default=None,
@@ -3215,7 +3462,7 @@ def create_server(
         ),
         keep_awake: Optional[bool] = Field(
             default=None,
-            description="Override Windows display/system keep-awake (defaults to true in hands_free, false in supervised).",
+            description="Override Windows display/system keep-awake (defaults to true in hands_free, false in supervised/guide).",
         ),
         show_bar: Optional[bool] = Field(
             default=None,
@@ -3234,8 +3481,16 @@ def create_server(
                 "Examples: 'all', 'none', 'canvas,pip', 'bar,pip'."
             ),
         ),
+        exclude_apps: Optional[str] = Field(
+            default=None,
+            description=(
+                "Comma-separated process names to mask/redact from screenshots & captures "
+                "(e.g. '1password.exe,bitwarden.exe,signal.exe'), 'defaults' to restore built-in password manager masks, "
+                "or 'none' to disable capture masking."
+            ),
+        ),
     ) -> list[TextContent]:
-        """Configure Supervised vs. Hands-Free mode, cursor speed preset, keep-awake, Floating Bar, Live PiP, and capture visibility."""
+        """Configure Supervised/Guide/Hands-Free mode, cursor speed preset, keep-awake, Floating Bar, Live PiP, capture visibility, and capture privacy redaction."""
         return await anyio.to_thread.run_sync(
             rt._set_control_mode_sync,
             mode,
@@ -3244,6 +3499,7 @@ def create_server(
             show_bar,
             show_pip,
             capture_visible,
+            exclude_apps,
         )
 
     @mcp.tool(structured_output=False)
@@ -3301,8 +3557,8 @@ def create_server(
         key: Optional[str] = Field(default=None, description="Key name for 'keypress' e.g. 'enter', 'tab'."),
         actions: Optional[list[dict[str, Any]]] = Field(
             default=None,
-            max_length=100,
-            description="Ordered batch of 1..100 zero-steal background actions for action='batch' (supports optional=true per step).",
+            max_length=rt.max_batch_actions,
+            description=f"Ordered batch of 1..{rt.max_batch_actions} zero-steal background actions for action='batch' (supports optional=true per step).",
         ),
         pace_ms: int = Field(default=0, ge=0, le=2000, description="Optional delay ms between batch steps (default 0)."),
         screenshot: ActionScreenshotParam = False,
@@ -3318,7 +3574,7 @@ def create_server(
             description="Optional agent identifier for multi-cursor virtual pointer projection, HWND conflict checks, and auto task logging.",
         ),
     ) -> list[ImageContent | TextContent]:
-        """Control a background Windows app (single or 100-step batch) WITHOUT moving the user's cursor or stealing window focus."""
+        """Control a background Windows app (single or up to 4000-step batch) WITHOUT moving the user's cursor or stealing window focus."""
         return await anyio.to_thread.run_sync(
             rt._bg_action_sync,
             hwnd,
@@ -3456,8 +3712,8 @@ def create_server(
         ),
         actions: Optional[list[dict[str, Any]]] = Field(
             default=None,
-            max_length=200,
-            description="Ordered batch of 1..200 CDP actions for action='batch' (supports click, type, if_exists, wait_and_click, fill_form, wait_for, keypress, etc.).",
+            max_length=rt.max_batch_actions,
+            description=f"Ordered batch of 1..{rt.max_batch_actions} CDP actions for action='batch' (supports click, type, if_exists, wait_and_click, fill_form, wait_for, keypress, etc.).",
         ),
         pace_ms: int = Field(
             default=0, ge=0, le=2000, description="Optional delay ms between steps in action='batch' (default 0 = max speed)."

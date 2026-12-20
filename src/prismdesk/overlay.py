@@ -319,6 +319,11 @@ def render_hud_image(mode: str, detail: str, width: int = 440, height: int = 46)
         border = (52, 211, 153, 175)
         bg = (14, 24, 24, 232)
         prefix = "HANDS-FREE"
+    elif mode == "guide":
+        accent = (129, 140, 248, 255)  # indigo
+        border = (129, 140, 248, 180)
+        bg = (20, 18, 34, 232)
+        prefix = "GUIDE"
     else:
         accent = (56, 189, 248, 255)  # sky cyan
         border = (56, 189, 248, 170)

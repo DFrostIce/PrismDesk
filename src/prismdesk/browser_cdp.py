@@ -1453,7 +1453,7 @@ class BackgroundBrowserCDP:
         pace_ms: int = 0,
         stop_check: Callable[[], str | None] | None = None,
     ) -> dict[str, Any]:
-        """Execute 1..200 CDP actions in one ultra-fast round-trip (~2-5 ms per click)."""
+        """Execute 1..4000 CDP actions in one ultra-fast round-trip (~2-5 ms per click)."""
         if not actions:
             raise ValueError("actions must contain at least 1 step.")
         pace_s = max(0.0, min(2.0, pace_ms / 1000.0))

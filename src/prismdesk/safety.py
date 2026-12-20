@@ -15,7 +15,7 @@ from typing import Callable, Literal
 # Magic tag stamped into dwExtraInfo of all PrismDesk SendInput calls.
 INPUT_MAGIC_EXTRA_INFO = 0x5052534D  # "PRSM"
 
-ControlMode = Literal["supervised", "hands_free"]
+ControlMode = Literal["supervised", "hands_free", "guide"]
 
 WH_KEYBOARD_LL = 13
 WH_MOUSE_LL = 14
@@ -267,8 +267,8 @@ class SafetyController:
             return self._mode
 
     def set_mode(self, mode: ControlMode, keep_awake: bool | None = None) -> SafetySnapshot:
-        """Switch between 'supervised' and 'hands_free' control modes."""
-        if mode not in ("supervised", "hands_free"):
+        """Switch between 'supervised', 'hands_free', and 'guide' (draw/explain only, zero input) modes."""
+        if mode not in ("supervised", "hands_free", "guide"):
             raise ValueError(f"Unsupported control mode: {mode!r}")
         apply_val: bool | None = None
         with self._lock:
