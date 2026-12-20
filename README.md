@@ -102,7 +102,7 @@ PrismDesk does **not** commit third-party `.exe`/`.dll` binaries. To use native 
    Add-Type -MemberDefinition '[DllImport("wtsapi32.dll")] public static extern bool WTSEnableChildSessions(bool bEnable);' -Name Wts -Namespace Native
    [Native.Wts]::WTSEnableChildSessions($true)
    ```
-   *Note: When launching a Child Session, PrismDesk installs a Child-Session-only Startup entry (`%APPDATA%\...\Startup\PrismDesk-ChildSession.lnk` and `HKCU\...\Run\PrismDeskChildSession`) that verifies `current_session_id == WTSGetChildSessionId()` and exits immediately on your normal Console or standard RDP sessions.*
+   *Note: When launching a Child Session, PrismDesk installs a Child-Session-only Startup entry (`%APPDATA%\...\Startup\PrismDesk-ChildSession.lnk` and `HKCU\...\Run\PrismDeskChildSession`) that verifies `current_session_id == WTSGetChildSessionId()` and exits immediately on your normal Console or standard RDP sessions. In `supervised` mode PrismDesk asks for your approval (Allow/Cancel popup) before adding this entry; with `--no-bar` the AI cannot add it, so run `prismdesk install-child-autostart` yourself. Remove it anytime with `prismdesk uninstall-child-autostart` (or `remote_target(action="uninstall_child_autostart")`).*
 
 ---
 
@@ -157,6 +157,8 @@ Pass `"args": ["--show-bar"]` to show the Floating Command Bar immediately on st
 |---|---|---|
 | `doctor` | — | Subcommand: run environment diagnostics & print ready-to-paste MCP client config (`--json`, `--no-speech`) |
 | `setup-msrdpex` | — | Subcommand: download & SHA-256 verify Devolutions `MsRdpEx` (`--version`, `--arch`, `--force`) |
+| `install-child-autostart` | — | Subcommand: add the Child-Session-only worker to Windows Startup (`--port`) |
+| `uninstall-child-autostart` | — | Subcommand: remove the Child Session Startup shortcut & HKCU Run entry |
 | `--http` | `false` | Run Streamable HTTP server instead of `stdio` |
 | `--host` | `127.0.0.1` | Bind address for `--http` (non-loopback requires `--auth-token`) |
 | `--port` | `8765` | Port for `--http` |

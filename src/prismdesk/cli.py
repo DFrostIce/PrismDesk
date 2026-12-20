@@ -17,7 +17,13 @@ from .capture import DEFAULT_IMAGE_FORMAT
 from .coords import DEFAULT_MAX_DIM
 from .doctor import format_doctor_report, run_doctor
 from .overlay import CAPTURE_VISIBLE_DEFAULT, parse_capture_visible
-from .remote_target import MSRDPEX_PINNED_VERSION, download_msrdpex
+from .remote_target import (
+    DEFAULT_CHILD_PORT,
+    MSRDPEX_PINNED_VERSION,
+    download_msrdpex,
+    install_child_autostart,
+    uninstall_child_autostart,
+)
 from .server import (
     DEFAULT_MAX_BATCH_ACTIONS,
     PrismDeskRuntime,
@@ -109,6 +115,44 @@ def _run_setup_msrdpex(argv: list[str]) -> int:
     except Exception as exc:
         print(f"[prismdesk] Failed to install MsRdpEx: {exc}", file=sys.stderr)
         return 1
+
+
+def _run_install_child_autostart(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(
+        prog="prismdesk install-child-autostart",
+        description=(
+            "Add the Child-Session-only PrismDesk worker to Windows Startup (Startup shortcut + "
+            "HKCU Run entry). It exits immediately outside an active Windows Child Session."
+        ),
+    )
+    p.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_CHILD_PORT,
+        help=f"Child Session HTTP port (default: {DEFAULT_CHILD_PORT}).",
+    )
+    ns = p.parse_args(argv)
+    try:
+        res = install_child_autostart(port=ns.port)
+        print(json.dumps(res, indent=2))
+        return 0
+    except Exception as exc:
+        print(f"[prismdesk] Failed to install Child Session autostart: {exc}", file=sys.stderr)
+        return 1
+
+
+def _run_uninstall_child_autostart(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(
+        prog="prismdesk uninstall-child-autostart",
+        description=(
+            "Remove the PrismDesk Child Session Startup shortcut and HKCU Run entry. "
+            "Leaves %LOCALAPPDATA%\\PrismDesk (token, logs, MsRdpEx cache) in place."
+        ),
+    )
+    p.parse_args(argv)
+    res = uninstall_child_autostart()
+    print(json.dumps(res, indent=2))
+    return 0 if res.get("ok") else 1
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -249,6 +293,10 @@ def main(argv: list[str] | None = None) -> int:
         return _run_doctor(raw_argv[1:])
     if raw_argv and raw_argv[0] in ("setup-msrdpex", "download-msrdpex"):
         return _run_setup_msrdpex(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "install-child-autostart":
+        return _run_install_child_autostart(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "uninstall-child-autostart":
+        return _run_uninstall_child_autostart(raw_argv[1:])
 
     args = _build_parser().parse_args(raw_argv)
 

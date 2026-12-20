@@ -38,10 +38,13 @@ from .coordination import ResourceLockManager, TaskLedger
 from .remote_target import (
     DEFAULT_CHILD_PORT,
     RemoteTargetClient,
+    child_autostart_installed,
     download_msrdpex,
     generate_sandbox_wsb,
+    get_child_session_status,
     install_child_autostart,
     set_child_window_headless,
+    uninstall_child_autostart,
 )
 from .coords import (
     DEFAULT_MAX_DIM,
@@ -131,6 +134,7 @@ RemoteTargetAction = Literal[
     "hide_child_window",
     "show_child_window",
     "install_child_autostart",
+    "uninstall_child_autostart",
     "generate_sandbox",
     "launch_sandbox",
     "connect",
@@ -540,6 +544,57 @@ class PrismDeskRuntime:
                 if rw >= 4 and rh >= 4:
                     rects.append((int(r.get("x", 0)), int(r.get("y", 0)), rw, rh, proc))
         return rects
+
+    def _approve_child_autostart(self, action_name: str, port: int) -> TextContent | None:
+        """Require explicit user approval before adding PrismDesk to Windows Startup.
+
+        Returns None when the install may proceed, otherwise an error TextContent.
+        - Already installed: nothing new is persisted, so no prompt.
+        - hands_free: auto-approved (consistent with Hands-Free confirmation semantics).
+        - supervised with the Command Bar: Allow/Cancel popup.
+        - supervised without any approval UI (--no-bar): refused; the user must run
+          `prismdesk install-child-autostart` themselves.
+        """
+        if child_autostart_installed():
+            return None
+        if self.safety.mode == "hands_free":
+            return None
+        if not self.control_bar.enabled:
+            return self._text(
+                {
+                    "ok": False,
+                    "action": action_name,
+                    "approved": False,
+                    "reason": "approval_ui_unavailable",
+                    "message": (
+                        "Adding PrismDesk to Windows Startup requires user approval, but no approval UI is "
+                        "available (--no-bar). Ask the user to run `prismdesk install-child-autostart` "
+                        "themselves, then retry."
+                    ),
+                    **self._timing_meta(mark_action=False),
+                }
+            )
+        conf = self.control_bar.request_confirmation(
+            title="Add PrismDesk to Windows Startup",
+            description=(
+                "Allow PrismDesk to install a Child-Session worker that runs at every sign-in "
+                f"(Startup shortcut + HKCU\\...\\Run\\PrismDeskChildSession, port {int(port)})? "
+                "Remove anytime with `prismdesk uninstall-child-autostart`."
+            ),
+            timeout_ms=30000,
+        )
+        if conf.get("approved"):
+            return None
+        return self._text(
+            {
+                "ok": False,
+                "action": action_name,
+                "approved": False,
+                "reason": conf.get("reason", "denied"),
+                "message": "User did not approve adding PrismDesk to Windows Startup.",
+                **self._timing_meta(mark_action=False),
+            }
+        )
 
     def _paused_error_text(self, action_name: str, reason: str | None) -> TextContent:
         return self._text(
@@ -1774,9 +1829,20 @@ class PrismDeskRuntime:
                 res = download_msrdpex()
                 return [self._text({**res, **self._timing_meta(mark_action=False)})]
             if action == "install_child_autostart":
+                denied = self._approve_child_autostart("remote_target.install_child_autostart", port)
+                if denied is not None:
+                    return [denied]
                 res = install_child_autostart(port=port)
                 return [self._text({**res, **self._timing_meta(mark_action=False)})]
+            if action == "uninstall_child_autostart":
+                res = uninstall_child_autostart()
+                return [self._text({**res, **self._timing_meta(mark_action=False)})]
             if action == "launch_child_session":
+                # Only prompt when the launch can actually proceed (Child Sessions enabled on this PC).
+                if get_child_session_status(port=port).get("child_sessions_enabled"):
+                    denied = self._approve_child_autostart("remote_target.launch_child_session", port)
+                    if denied is not None:
+                        return [denied]
                 res = self.remote.launch_child_session(port=port, headless=True)
                 if res.get("ok") and res.get("connected"):
                     base_http = f"http://127.0.0.1:{int(port)}"
@@ -4011,7 +4077,12 @@ def create_server(
     async def remote_target(
         action: RemoteTargetAction = Field(
             ...,
-            description="Operation: status|setup_msrdpex|launch_child_session|hide_child_window|show_child_window|install_child_autostart|generate_sandbox|launch_sandbox|connect|disconnect|call.",
+            description=(
+                "Operation: status|setup_msrdpex|launch_child_session|hide_child_window|show_child_window|"
+                "install_child_autostart|uninstall_child_autostart|generate_sandbox|launch_sandbox|connect|disconnect|call. "
+                "launch_child_session and install_child_autostart add a Windows Startup entry and require user approval "
+                "in supervised mode."
+            ),
         ),
         remote_url: Optional[str] = Field(
             default=None,

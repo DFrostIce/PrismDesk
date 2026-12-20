@@ -336,7 +336,9 @@ def get_child_session_status(port: int = DEFAULT_CHILD_PORT) -> dict[str, Any]:
         "msrdpex_installed": mstscex is not None,
         "mstscex_path": mstscex,
         "rdp_path": _child_rdp_path(),
-        "autostart_installed": os.path.exists(lnk_path),
+        "autostart_installed": child_autostart_installed(),
+        "autostart_shortcut_installed": os.path.exists(lnk_path),
+        "autostart_registry_installed": _autostart_registry_installed(),
         "autostart_path": lnk_path,
         "child_server_url": child_url,
         "child_server_reachable": reachable,
@@ -486,6 +488,77 @@ def install_child_autostart(port: int = DEFAULT_CHILD_PORT) -> dict[str, Any]:
         "run_registry_installed": run_reg_installed,
         "port": int(cfg["port"]),
         "command": f'"{pythonw}" {worker_args}',
+        "uninstall_hint": "Run `prismdesk uninstall-child-autostart` or remote_target(action='uninstall_child_autostart') to remove.",
+    }
+
+
+_RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def _autostart_registry_installed() -> bool:
+    """Return True if the HKCU Run value for the Child Session worker exists."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY_PATH, 0, winreg.KEY_READ) as key:
+            winreg.QueryValueEx(key, RUN_REG_VALUE_NAME)
+        return True
+    except (FileNotFoundError, OSError):
+        return False
+
+
+def child_autostart_installed() -> bool:
+    """Return True if either the Startup shortcut or the HKCU Run entry is present."""
+    return os.path.exists(_startup_lnk_path()) or _autostart_registry_installed()
+
+
+def _delete_autostart_registry_value() -> bool:
+    """Delete the HKCU Run value. Returns True if a value was removed, False if absent."""
+    if sys.platform != "win32":
+        return False
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, RUN_REG_VALUE_NAME)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def uninstall_child_autostart() -> dict[str, Any]:
+    """Remove the Child Session Startup shortcut and HKCU Run entry (safe to call repeatedly).
+
+    Leaves %LOCALAPPDATA%\\PrismDesk (child_session.json token, logs, MsRdpEx cache) untouched.
+    """
+    lnk_path = _startup_lnk_path()
+    shortcut_removed = False
+    errors: list[str] = []
+    if os.path.exists(lnk_path):
+        try:
+            os.remove(lnk_path)
+            shortcut_removed = True
+        except OSError as exc:
+            errors.append(f"shortcut: {exc}")
+
+    run_reg_removed = False
+    try:
+        run_reg_removed = _delete_autostart_registry_value()
+    except OSError as exc:
+        errors.append(f"registry: {exc}")
+
+    still_installed = child_autostart_installed()
+    return {
+        "ok": not still_installed,
+        "shortcut_removed": shortcut_removed,
+        "run_registry_removed": run_reg_removed,
+        "autostart_installed": still_installed,
+        "autostart_path": lnk_path,
+        "run_registry_value": f"HKCU\\{_RUN_KEY_PATH}\\{RUN_REG_VALUE_NAME}",
+        "data_dir_kept": _child_data_dir(),
+        **({"errors": errors} if errors else {}),
     }
 
 
