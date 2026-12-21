@@ -5,7 +5,7 @@ from __future__ import annotations
 import ctypes
 import sys
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 _DPI_INITIALIZED = False
 

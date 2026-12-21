@@ -21,8 +21,16 @@ from prismdesk.capture import CaptureEngine, draw_som_marks
 from prismdesk.server import PrismDeskRuntime, create_server
 
 
-def test_version_is_0_4_0():
-    assert __version__ == "0.4.0"
+def test_version_matches_pyproject():
+    import pathlib
+    import re
+
+    pyproject = (pathlib.Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+    m = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.MULTILINE)
+    assert m is not None
+    assert __version__ == m.group(1)
+    parts = tuple(int(p) for p in __version__.split(".")[:3])
+    assert parts >= (0, 4, 1)
 
 
 # ---- 1. Set-of-Mark (SoM) Visual Grounding ----
