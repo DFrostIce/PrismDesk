@@ -78,7 +78,28 @@ PrismDesk gives **any** MCP-compatible AI client (Claude Desktop, Claude Code, C
 
 ## Installation
 
-**Requirements:** Windows 10/11, Python 3.10+.
+**Requirements:** Windows 10/11 (x64).
+
+### Option 1: 1-Line PowerShell Installer (Recommended, no SmartScreen prompt)
+
+Installs PrismDesk into `%LOCALAPPDATA%\PrismDesk\app` (auto-provisions Python 3.12 via `uv` if missing, adds `prismdesk` to your User `PATH`, and runs `prismdesk doctor`):
+
+```powershell
+irm https://raw.githubusercontent.com/DFrostIce/PrismDesk/main/install.ps1 | iex
+```
+
+To uninstall cleanly later:
+```powershell
+irm https://raw.githubusercontent.com/DFrostIce/PrismDesk/main/uninstall.ps1 | iex
+```
+
+### Option 2: Windows Setup Wizard (`.exe`) or Portable `.zip`
+
+Download the latest **`PrismDesk-v*-Setup-x64.exe`** (per-user installer with Start Menu shortcuts, PATH option, and Windows Add/Remove Programs uninstaller) or **`PrismDesk-v*-Windows-x64-portable.zip`** from [GitHub Releases](https://github.com/DFrostIce/PrismDesk/releases/latest) (verify checksums with `SHA256SUMS.txt`).
+
+*Note: The standalone `.exe` setup is unsigned, so Windows SmartScreen may show "More info -> Run anyway" on first launch. If Smart App Control is enabled, use Option 1 above.*
+
+### Option 3: Developer Install from Source
 
 ```powershell
 git clone https://github.com/DFrostIce/PrismDesk.git
