@@ -80,6 +80,12 @@ if sys.platform == "win32":
     _user32.GetClipboardData.restype = wt.HANDLE
     _user32.SetClipboardData.argtypes = [wt.UINT, wt.HANDLE]
     _user32.SetClipboardData.restype = wt.HANDLE
+    _user32.RegisterClipboardFormatW.argtypes = [wt.LPCWSTR]
+    _user32.RegisterClipboardFormatW.restype = wt.UINT
+    _user32.IsClipboardFormatAvailable.argtypes = [wt.UINT]
+    _user32.IsClipboardFormatAvailable.restype = wt.BOOL
+    _user32.GetClipboardOwner.argtypes = []
+    _user32.GetClipboardOwner.restype = wt.HWND
     if _dwmapi is not None:
         _dwmapi.DwmGetWindowAttribute.argtypes = [
             wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD
@@ -380,6 +386,95 @@ def clipboard_get() -> str:
             return ctypes.wstring_at(ptr)
         finally:
             _kernel32.GlobalUnlock(handle)
+    finally:
+        _user32.CloseClipboard()
+
+
+# Clipboard formats that apps (notably password managers) add to mark content as private.
+# Documented by Microsoft for clipboard monitors / Clipboard History; "Clipboard Viewer Ignore"
+# is a widely used legacy convention (e.g. KeePass).
+_PRIVATE_MARKER_FORMATS = (
+    "ExcludeClipboardContentFromMonitorProcessing",
+    "Clipboard Viewer Ignore",
+)
+# DWORD-valued formats; a value of 0 means "do not keep / sync this content".
+_PRIVATE_DWORD_FORMATS = ("CanIncludeInClipboardHistory", "CanUploadToCloudClipboard")
+
+
+def evaluate_clipboard_privacy(
+    owner_process: str,
+    exclude_apps: set[str] | None,
+    marker_formats: list[str],
+    zero_dword_formats: list[str],
+) -> str | None:
+    """Return a reason string if clipboard content should be withheld, else None (pure logic)."""
+    if marker_formats:
+        return f"marked private by the copying app ({marker_formats[0]})"
+    if zero_dword_formats:
+        return f"marked private by the copying app ({zero_dword_formats[0]}=0)"
+    if owner_process and exclude_apps:
+        from .capture import matches_excluded_app
+
+        if matches_excluded_app(owner_process, exclude_apps):
+            return f"copied from excluded app {owner_process}"
+    return None
+
+
+def clipboard_get_guarded(exclude_apps: set[str] | None = None) -> dict[str, Any]:
+    """Read clipboard text unless it is marked private or owned by an excluded app.
+
+    Returns {"text", "withheld", "reason", "owner_process"}. Withheld text is never read.
+    """
+    if sys.platform != "win32":
+        return {"text": "", "withheld": False, "reason": None, "owner_process": ""}
+    _open_clipboard_retry()
+    try:
+        owner_process = ""
+        try:
+            owner = _user32.GetClipboardOwner()
+            if owner:
+                owner_process = get_window_process_name(int(owner))
+        except Exception:
+            owner_process = ""
+
+        markers: list[str] = []
+        for name in _PRIVATE_MARKER_FORMATS:
+            fmt = _user32.RegisterClipboardFormatW(name)
+            if fmt and _user32.IsClipboardFormatAvailable(fmt):
+                markers.append(name)
+
+        zero_dwords: list[str] = []
+        for name in _PRIVATE_DWORD_FORMATS:
+            fmt = _user32.RegisterClipboardFormatW(name)
+            if not fmt or not _user32.IsClipboardFormatAvailable(fmt):
+                continue
+            h = _user32.GetClipboardData(fmt)
+            if not h:
+                continue
+            p = _kernel32.GlobalLock(h)
+            if not p:
+                continue
+            try:
+                if ctypes.c_uint32.from_address(p).value == 0:
+                    zero_dwords.append(name)
+            finally:
+                _kernel32.GlobalUnlock(h)
+
+        reason = evaluate_clipboard_privacy(owner_process, exclude_apps, markers, zero_dwords)
+        if reason:
+            return {"text": "", "withheld": True, "reason": reason, "owner_process": owner_process}
+
+        text = ""
+        if _user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            handle = _user32.GetClipboardData(CF_UNICODETEXT)
+            if handle:
+                ptr = _kernel32.GlobalLock(handle)
+                if ptr:
+                    try:
+                        text = ctypes.wstring_at(ptr)
+                    finally:
+                        _kernel32.GlobalUnlock(handle)
+        return {"text": text, "withheld": False, "reason": None, "owner_process": owner_process}
     finally:
         _user32.CloseClipboard()
 

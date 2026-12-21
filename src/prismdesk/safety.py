@@ -79,7 +79,10 @@ class _KBDLLHOOKSTRUCT(ctypes.Structure):
     ]
 
 
-HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+# ctypes.WINFUNCTYPE only exists on Windows builds of CPython. Fall back to CFUNCTYPE so this
+# module (and everything importing it) loads on macOS/Linux for tests; hooks never start there.
+_WINFUNCTYPE = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+HOOKPROC = _WINFUNCTYPE(LRESULT, ctypes.c_int, wt.WPARAM, wt.LPARAM)
 
 
 def set_system_keep_awake(enabled: bool) -> bool:

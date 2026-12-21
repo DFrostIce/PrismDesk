@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 
@@ -334,6 +335,7 @@ async def test_server_v02_coordination_and_pool_tools(tmp_path, monkeypatch):
         rt.close()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Liquid Glass UI needs a Windows desktop")
 def test_glass_ui_subprocess_starts_without_stdin_deadlock():
     """Regression test: PySide6 Liquid Glass subprocess must initialize promptly without falling back to Tkinter."""
     pytest.importorskip("PySide6")

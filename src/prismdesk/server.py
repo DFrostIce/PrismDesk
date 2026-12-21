@@ -18,7 +18,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ImageContent, TextContent
 from pydantic import Field
 
-from . import ensure_dpi_aware
+from . import __version__, ensure_dpi_aware
 from .background_win import (
     BgActionKind,
     background_window_action,
@@ -38,10 +38,13 @@ from .coordination import ResourceLockManager, TaskLedger
 from .remote_target import (
     DEFAULT_CHILD_PORT,
     RemoteTargetClient,
+    child_autostart_installed,
     download_msrdpex,
     generate_sandbox_wsb,
+    get_child_session_status,
     install_child_autostart,
     set_child_window_headless,
+    uninstall_child_autostart,
 )
 from .coords import (
     DEFAULT_MAX_DIM,
@@ -60,6 +63,7 @@ from .input_engine import (
 )
 from .overlay import ScreenOverlay, parse_capture_visible, pick_agent_color
 from .safety import ControlMode, SafetyController, SafetySnapshot
+from .tray import ActivityLog, TrayController, data_dir as prismdesk_data_dir, install_activity_logging, logs_dir
 from .schemas import (
     Action,
     Button,
@@ -78,6 +82,7 @@ from .uia import find_ui_elements, inspect_ui as uia_inspect_ui
 from .windows_wm import (
     clipboard_clear,
     clipboard_get,
+    clipboard_get_guarded,
     clipboard_set,
     focus_window as wm_focus_window,
     get_cursor_info,
@@ -131,6 +136,7 @@ RemoteTargetAction = Literal[
     "hide_child_window",
     "show_child_window",
     "install_child_autostart",
+    "uninstall_child_autostart",
     "generate_sandbox",
     "launch_sandbox",
     "connect",
@@ -220,8 +226,10 @@ class PrismDeskRuntime:
         exclude_apps: str | list[str] | set[str] | None = None,
         include_default_exclude_apps: bool = True,
         max_batch_actions: int | None = None,
+        allow_private_clipboard: bool = False,
     ) -> None:
         ensure_dpi_aware()
+        self.allow_private_clipboard = bool(allow_private_clipboard)
         self.default_max_dim = default_max_dim
         self.default_format: ImageFormat = default_format
         self.max_batch_actions: int = parse_max_batch_actions(max_batch_actions)
@@ -235,6 +243,10 @@ class PrismDeskRuntime:
         self.locks = ResourceLockManager()
         self.ledger = TaskLedger()
         self.remote = RemoteTargetClient()
+        self.activity = ActivityLog()
+        self._tray: TrayController | None = None
+        self._tray_info: dict[str, Any] = {"transport": "stdio", "http_url": None, "log_path": None}
+        self._started_at = time.time()
         self._capture_visible: dict[str, bool] = parse_capture_visible(
             capture_visible,
             include_overlay_in_capture=not exclude_overlay_from_capture,
@@ -462,7 +474,57 @@ class PrismDeskRuntime:
         if self._enable_hooks:
             self.safety.start()
 
+    # ---- System tray icon ----
+
+    def start_tray(
+        self, transport: str = "stdio", http_url: str | None = None, log_path: str | None = None
+    ) -> bool:
+        """Show the PrismDesk tray icon (Windows). Safe to call once at startup."""
+        self._tray_info = {"transport": transport, "http_url": http_url, "log_path": log_path}
+        if self._tray is None:
+            self._tray = TrayController(self.tray_status, self._on_tray_command)
+        return self._tray.start()
+
+    def tray_status(self) -> dict[str, Any]:
+        """Snapshot shown by the tray icon (no tool arguments or screen content)."""
+        from .remote_target import _startup_lnk_path
+
+        snap = self.safety.snapshot()
+        child_log = os.path.join(prismdesk_data_dir(), "child_worker.log")
+        return {
+            "version": __version__,
+            "pid": os.getpid(),
+            "uptime_s": round(time.time() - self._started_at),
+            "mode": snap.mode,
+            "paused": snap.paused,
+            "pause_reason": snap.pause_reason,
+            "active_batch": snap.active_batch,
+            "transport": self._tray_info.get("transport"),
+            "http_url": self._tray_info.get("http_url"),
+            "remote_url": self.remote.url,
+            "bar_enabled": bool(self.control_bar.enabled),
+            "autostart_installed": os.path.exists(_startup_lnk_path()),
+            "log_path": self._tray_info.get("log_path"),
+            "logs_dir": logs_dir(),
+            "data_dir": prismdesk_data_dir(),
+            "child_log_path": child_log,
+            "child_log_exists": os.path.isfile(child_log),
+            "activity": self.activity.snapshot(),
+        }
+
+    def _on_tray_command(self, cmd: str) -> None:
+        """Handle tray menu commands. De-escalation and UI toggles only (never resume/hands-free)."""
+        if cmd == "pause":
+            self.safety.trigger_interrupt("user_tray_pause", pause=True)
+        elif cmd == "guide":
+            self.safety.set_mode("guide")
+        elif cmd == "toggle_bar" and self.control_bar.enabled:
+            self.start()
+            self.control_bar.toggle_bar()
+
     def close(self) -> None:
+        if self._tray is not None:
+            self._tray.stop()
         stream_task = self._active_frame_stream
         self._active_frame_stream = None
         if stream_task is not None and not stream_task.done():
@@ -540,6 +602,57 @@ class PrismDeskRuntime:
                 if rw >= 4 and rh >= 4:
                     rects.append((int(r.get("x", 0)), int(r.get("y", 0)), rw, rh, proc))
         return rects
+
+    def _approve_child_autostart(self, action_name: str, port: int) -> TextContent | None:
+        """Require explicit user approval before adding PrismDesk to Windows Startup.
+
+        Returns None when the install may proceed, otherwise an error TextContent.
+        - Already installed: nothing new is persisted, so no prompt.
+        - hands_free: auto-approved (consistent with Hands-Free confirmation semantics).
+        - supervised with the Command Bar: Allow/Cancel popup.
+        - supervised without any approval UI (--no-bar): refused; the user must run
+          `prismdesk install-child-autostart` themselves.
+        """
+        if child_autostart_installed():
+            return None
+        if self.safety.mode == "hands_free":
+            return None
+        if not self.control_bar.enabled:
+            return self._text(
+                {
+                    "ok": False,
+                    "action": action_name,
+                    "approved": False,
+                    "reason": "approval_ui_unavailable",
+                    "message": (
+                        "Adding PrismDesk to Windows Startup requires user approval, but no approval UI is "
+                        "available (--no-bar). Ask the user to run `prismdesk install-child-autostart` "
+                        "themselves, then retry."
+                    ),
+                    **self._timing_meta(mark_action=False),
+                }
+            )
+        conf = self.control_bar.request_confirmation(
+            title="Add PrismDesk to Windows Startup",
+            description=(
+                "Allow PrismDesk to install a Child-Session worker that runs at every sign-in "
+                f"(Startup shortcut + HKCU\\...\\Run\\PrismDeskChildSession, port {int(port)})? "
+                "Remove anytime with `prismdesk uninstall-child-autostart`."
+            ),
+            timeout_ms=30000,
+        )
+        if conf.get("approved"):
+            return None
+        return self._text(
+            {
+                "ok": False,
+                "action": action_name,
+                "approved": False,
+                "reason": conf.get("reason", "denied"),
+                "message": "User did not approve adding PrismDesk to Windows Startup.",
+                **self._timing_meta(mark_action=False),
+            }
+        )
 
     def _paused_error_text(self, action_name: str, reason: str | None) -> TextContent:
         return self._text(
@@ -944,7 +1057,28 @@ class PrismDeskRuntime:
             return [self._paused_error_text(f"clipboard.{action}", reason)]
         try:
             if action == "get":
-                content = clipboard_get()
+                if self.allow_private_clipboard:
+                    guarded = {"text": clipboard_get(), "withheld": False, "reason": None}
+                else:
+                    guarded = clipboard_get_guarded(self._exclude_apps)
+                if guarded["withheld"]:
+                    return [
+                        self._text(
+                            {
+                                "ok": False,
+                                "action": "get",
+                                "withheld": True,
+                                "reason": "clipboard_private",
+                                "detail": guarded["reason"],
+                                "message": (
+                                    "The clipboard holds content the copying app marked private (or that came "
+                                    "from an excluded app such as a password manager), so it was not shared."
+                                ),
+                                **self._timing_meta(mark_action=False),
+                            }
+                        )
+                    ]
+                content = guarded["text"]
                 return [
                     self._text(
                         {
@@ -1774,9 +1908,20 @@ class PrismDeskRuntime:
                 res = download_msrdpex()
                 return [self._text({**res, **self._timing_meta(mark_action=False)})]
             if action == "install_child_autostart":
+                denied = self._approve_child_autostart("remote_target.install_child_autostart", port)
+                if denied is not None:
+                    return [denied]
                 res = install_child_autostart(port=port)
                 return [self._text({**res, **self._timing_meta(mark_action=False)})]
+            if action == "uninstall_child_autostart":
+                res = uninstall_child_autostart()
+                return [self._text({**res, **self._timing_meta(mark_action=False)})]
             if action == "launch_child_session":
+                # Only prompt when the launch can actually proceed (Child Sessions enabled on this PC).
+                if get_child_session_status(port=port).get("child_sessions_enabled"):
+                    denied = self._approve_child_autostart("remote_target.launch_child_session", port)
+                    if denied is not None:
+                        return [denied]
                 res = self.remote.launch_child_session(port=port, headless=True)
                 if res.get("ok") and res.get("connected"):
                     base_http = f"http://127.0.0.1:{int(port)}"
@@ -2517,11 +2662,23 @@ class PrismDeskRuntime:
                     }
                 )
             ]
-        if (
-            self.safety.mode == "supervised"
-            and is_sensitive_launch_target(target)
-            and self.control_bar.enabled
-        ):
+        if self.safety.mode == "supervised" and is_sensitive_launch_target(target, args):
+            if not self.control_bar.enabled:
+                return [
+                    self._text(
+                        {
+                            "ok": False,
+                            "approved": False,
+                            "target": target,
+                            "reason": "approval_ui_unavailable",
+                            "message": (
+                                "Launching this program needs user approval in supervised mode, but no approval "
+                                "UI is available (--no-bar). Ask the user to launch it, or to switch to hands_free."
+                            ),
+                            **self._timing_meta(mark_action=False),
+                        }
+                    )
+                ]
             conf = self.control_bar.request_confirmation(
                 title="Launch Sensitive Command",
                 description=f"Allow PrismDesk to launch: {target} {' '.join(args or [])}".strip(),
@@ -4011,7 +4168,12 @@ def create_server(
     async def remote_target(
         action: RemoteTargetAction = Field(
             ...,
-            description="Operation: status|setup_msrdpex|launch_child_session|hide_child_window|show_child_window|install_child_autostart|generate_sandbox|launch_sandbox|connect|disconnect|call.",
+            description=(
+                "Operation: status|setup_msrdpex|launch_child_session|hide_child_window|show_child_window|"
+                "install_child_autostart|uninstall_child_autostart|generate_sandbox|launch_sandbox|connect|disconnect|call. "
+                "launch_child_session and install_child_autostart add a Windows Startup entry and require user approval "
+                "in supervised mode."
+            ),
         ),
         remote_url: Optional[str] = Field(
             default=None,
@@ -4044,4 +4206,5 @@ def create_server(
             rt._remote_target_sync, action, remote_url, tool_name, arguments, port, memory_mb, auth_token
         )
 
+    install_activity_logging(mcp, rt.activity)
     return mcp, rt

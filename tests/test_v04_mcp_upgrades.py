@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from unittest.mock import patch
+
+import pytest
 
 from PIL import Image, ImageDraw
 
@@ -82,6 +85,7 @@ def test_draw_som_marks_renders_numbered_badges_dedupes_and_respects_redaction()
     assert img.tobytes() != before_px
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="needs a Windows desktop to capture")
 def test_screenshot_som_attaches_marks_and_respects_privacy():
     rt = PrismDeskRuntime(
         enable_overlay=False,

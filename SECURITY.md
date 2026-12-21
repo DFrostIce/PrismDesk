@@ -14,14 +14,16 @@ PrismDesk is a local Windows Computer-Use MCP server capable of capturing screen
    - Non-loopback bindings (e.g., `--host 0.0.0.0`) are refused unless an explicit `--auth-token` (or `PRISMDESK_AUTH_TOKEN`) is configured.
 
 3. **Input, App-Launch & Browser Hardening**
-   - `launch_app` blocks UNC network paths, unsafe URI schemes (`file://`, `javascript:`, `vbscript:`, etc.), and dangerous script extensions, and requires human confirmation in Supervised mode for command shells (`cmd`, `powershell`, `pwsh`, `regedit`, etc.).
+   - `launch_app` blocks UNC network paths, unsafe URI schemes (`file://`, `javascript:`, `vbscript:`, etc.), and dangerous script extensions, and requires human confirmation in Supervised mode for programs that can run commands, change system configuration, install software, or download files (shells and terminals, script interpreters, `rundll32`, `regsvr32`, `msiexec`, `certutil`, `schtasks`, `wmic`, and similar), for scripts, installers, `.reg` files and shortcuts, and when any of these appear in the arguments. Without an approval UI (`--no-bar`) such launches are refused in Supervised mode.
+   - `clipboard(action="get")` withholds content the copying app marked private (`ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, `CanIncludeInClipboardHistory=0`) or copied from an excluded app such as a password manager, unless `--allow-private-clipboard` is set. Type-via-clipboard never re-writes private clipboard content.
    - `browser_open` / `browser_act(navigate)` allowlist `http://`, `https://`, `about:blank`, and `data:text/html`. Dynamic actions returned from in-page `reflex` scripts are restricted to safe pointer/keyboard primitives.
    - Windows UI Automation (`inspect_ui`) redacts fields where `CurrentIsPassword` is set, and capturable PiP tickers never echo raw typed text.
    - Generated Windows Sandbox `.wsb` configurations map the host environment `<ReadOnly>true</ReadOnly>` and inject a per-session Bearer token.
 
 4. **Verified Third-Party Child Session Extension**
    - PrismDesk does **not** bundle precompiled `.exe`/`.dll` binaries in this repository.
-   - `prismdesk setup-msrdpex` downloads official Devolutions `MsRdpEx` archives over HTTPS and verifies their exact **SHA-256 checksum** before extraction.
+   - `prismdesk setup-msrdpex` downloads official Devolutions `MsRdpEx` archives over HTTPS and verifies their exact **SHA-256 checksum** before extraction, then verifies the Authenticode signature (valid, signed by `DEVOLUTIONS INC.`) before installing `mstscex.exe` / `MsRdpEx.dll`. Unpinned versions (`--version latest`) are refused if the signature cannot be verified.
+   - The Child Session Bearer token in `%LOCALAPPDATA%\PrismDesk\child_session.json` is encrypted with Windows DPAPI (current user); older plaintext files are upgraded on first read.
    - The Child Session autostart worker verifies `current_session_id == WTSGetChildSessionId()` before starting so it never activates on the main Console or arbitrary incoming RDP logins.
 
 ## Reporting a Vulnerability

@@ -8,7 +8,7 @@ import threading
 
 import pytest
 
-from prismdesk.browser_cdp import BackgroundBrowserCDP
+from prismdesk.browser_cdp import BackgroundBrowserCDP, find_browser_executable
 from prismdesk.server import PrismDeskRuntime, _parse_hex_rgb
 
 
@@ -57,6 +57,12 @@ def test_watch_screen_roi_and_color_reflex_dry_run():
         rt.close()
 
 
+requires_chromium = pytest.mark.skipif(
+    find_browser_executable() is None, reason="needs Google Chrome or Microsoft Edge"
+)
+
+
+@requires_chromium
 def test_cdp_screencast_batch_wait_for_and_reflex(tmp_path):
     """End-to-end live CDP benchmark & verification on an interactive data: URL."""
     frames_received: list[int] = []
@@ -157,6 +163,7 @@ def test_diff_crop_vision_engine():
     assert out3.width < 400 and out3.height < 300
 
 
+@requires_chromium
 def test_cdp_compound_flow_and_diff_only_screenshot(tmp_path):
     """Verify if_exists, fill_form, wait_and_click, and diff_only CDP screenshots in 1 flow."""
     import urllib.parse

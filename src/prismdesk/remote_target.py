@@ -11,6 +11,7 @@ import io
 import json
 import os
 import platform
+import re
 import secrets
 import shutil
 import subprocess
@@ -24,6 +25,8 @@ from typing import Any
 
 import httpx
 
+from .secret_store import read_child_session_config, write_child_session_config
+
 DEFAULT_CHILD_PORT = 8766
 STARTUP_LNK_NAME = "PrismDesk-ChildSession.lnk"
 RUN_REG_VALUE_NAME = "PrismDeskChildSession"
@@ -35,6 +38,11 @@ MSRDPEX_PINNED_SHA256: dict[str, str] = {
     "arm64": "D68C5AADEDE65079A0D9930D5DAD2B9CB7545271C521F2517E64FDD2FFFC258B",
     "x86": "E6571F2875AAE53E1093F0F2FCDDEA5CABF5FAC670D977F2EC51F07FB2500203",
 }
+# Organization in the EV code-signing certificate on official MsRdpEx binaries
+# (GlobalSign GCC R45 EV CodeSigning CA 2020 -> "DEVOLUTIONS INC.").
+MSRDPEX_SIGNER_ORG = "DEVOLUTIONS INC."
+_MSRDPEX_SIGNED_FILES = ("mstscex.exe", "MsRdpEx.dll")
+
 _MSRDPEX_MIT_LICENSE = """MIT License
 
 Copyright (c) 2021-2026 Devolutions Inc.
@@ -94,25 +102,26 @@ def _default_wsb_path() -> str:
 
 
 def _read_child_token() -> str | None:
+    """Return the Child Session token (DPAPI-encrypted on disk; older plaintext files are upgraded)."""
     cfg = _child_config_path()
     try:
-        if os.path.isfile(cfg):
-            with open(cfg, encoding="utf-8") as f:
-                data = json.load(f)
-            tok = str(data.get("auth_token") or "").strip()
-            return tok or None
+        info = read_child_session_config(cfg)
     except Exception:
-        pass
-    return None
+        return None
+    tok = info["auth_token"]
+    if tok and info["needs_upgrade"]:
+        try:
+            write_child_session_config(cfg, info["port"] or DEFAULT_CHILD_PORT, tok)
+        except Exception:
+            pass
+    return tok
 
 
 def _ensure_child_config(port: int = DEFAULT_CHILD_PORT) -> dict[str, Any]:
     cfg = _child_config_path()
     token = _read_child_token() or secrets.token_urlsafe(32)
-    payload = {"port": int(port), "auth_token": token}
-    with open(cfg, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
-    return payload
+    write_child_session_config(cfg, port, token)
+    return {"port": int(port), "auth_token": token}
 
 
 def _detect_windows_arch() -> str:
@@ -139,6 +148,69 @@ def find_mstscex_path() -> str | None:
     if found and os.path.isfile(os.path.join(os.path.dirname(found), "MsRdpEx.dll")):
         return found
     return None
+
+
+def _subject_org(subject: str) -> str:
+    """Extract the O= (organization) value from an X.500 subject string as Windows formats it."""
+    m = re.search(r'(?:^|,\s*)O=("([^"]*)"|[^,]*)', subject or "")
+    if not m:
+        return ""
+    return (m.group(2) if m.group(2) is not None else m.group(1)).strip()
+
+
+def evaluate_msrdpex_signature(status: str, subject: str) -> str | None:
+    """Return an error message if a file's Authenticode result is unacceptable, else None."""
+    if str(status) != "Valid":
+        return f"Authenticode status is {status or 'unknown'!r} (expected 'Valid')"
+    org = _subject_org(subject)
+    if org.rstrip(".").casefold() != MSRDPEX_SIGNER_ORG.rstrip(".").casefold():
+        return f"signed by {org or 'unknown'!r}, expected {MSRDPEX_SIGNER_ORG!r}"
+    return None
+
+
+_SIG_PS_SCRIPT = (
+    "$ErrorActionPreference = 'Stop'; "
+    "$out = foreach ($p in ($env:PRISMDESK_SIG_PATHS -split '\\|')) { "
+    "$s = Get-AuthenticodeSignature -LiteralPath $p; "
+    "[pscustomobject]@{ path = $p; status = [string]$s.Status; "
+    "subject = $(if ($s.SignerCertificate) { $s.SignerCertificate.Subject } else { '' }) } }; "
+    "ConvertTo-Json -InputObject @($out) -Compress"
+)
+
+
+def verify_authenticode(paths: list[str]) -> list[dict[str, str]]:
+    """Return [{'path', 'status', 'subject'}] from Windows' Authenticode verification (WinVerifyTrust).
+
+    Raises RuntimeError if verification cannot run (not Windows, or PowerShell unavailable).
+    """
+    if sys.platform != "win32":
+        raise RuntimeError("Authenticode verification is only available on Windows.")
+    ps_exe = os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"
+    )
+    if not os.path.isfile(ps_exe):
+        ps_exe = "powershell.exe"
+    env = dict(os.environ)
+    env["PRISMDESK_SIG_PATHS"] = "|".join(os.path.abspath(p) for p in paths)  # '|' is invalid in Windows paths
+    proc = subprocess.run(
+        [ps_exe, "-NoProfile", "-NonInteractive", "-Command", _SIG_PS_SCRIPT],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60.0,
+        env=env,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Get-AuthenticodeSignature failed: {(proc.stderr or proc.stdout).strip()[:300]}")
+    data = json.loads(proc.stdout or "[]")
+    if isinstance(data, dict):
+        data = [data]
+    return [
+        {"path": str(d.get("path", "")), "status": str(d.get("status", "")), "subject": str(d.get("subject") or "")}
+        for d in data
+    ]
 
 
 def download_msrdpex(
@@ -202,29 +274,63 @@ def download_msrdpex(
             f"SHA-256 verification failed for {asset_name}! Expected {expected_sha256}, got {actual_sha256}."
         )
 
+    is_pinned = tag == MSRDPEX_PINNED_VERSION and target_arch in MSRDPEX_PINNED_SHA256
     dest = _msrdpex_install_dir()
-    extracted: list[str] = []
-    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            fname = os.path.basename(info.filename)
-            if not fname:
-                continue
-            if fname.lower() in ("mstscex.exe", "msrdpex.dll", "license", "license.txt"):
-                out_path = os.path.join(dest, fname)
-                with zf.open(info) as src_f, open(out_path, "wb") as dst_f:
-                    shutil.copyfileobj(src_f, dst_f)
-                extracted.append(out_path)
+    staging = os.path.join(dest, f".staging-{secrets.token_hex(4)}")
+    os.makedirs(staging, exist_ok=True)
+    try:
+        staged: dict[str, str] = {}
+        with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                fname = os.path.basename(info.filename.replace("\\", "/"))
+                if not fname:
+                    continue
+                if fname.lower() in ("mstscex.exe", "msrdpex.dll", "license", "license.txt"):
+                    out_path = os.path.join(staging, fname)
+                    with zf.open(info) as src_f, open(out_path, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+                    staged[fname.lower()] = out_path
+
+        if "mstscex.exe" not in staged or "msrdpex.dll" not in staged:
+            raise RuntimeError(f"Archive {asset_name} did not contain mstscex.exe and MsRdpEx.dll.")
+
+        # Verify the Devolutions code signature before anything is placed where it will be run.
+        sig_paths = [staged["mstscex.exe"], staged["msrdpex.dll"]]
+        signature_verified = False
+        signature_note: str | None = None
+        try:
+            results = verify_authenticode(sig_paths)
+        except Exception as exc:
+            if not is_pinned:
+                raise RuntimeError(
+                    f"Could not verify the Devolutions code signature for {tag} ({exc}). Unpinned MsRdpEx "
+                    f"versions require signature verification; use the pinned {MSRDPEX_PINNED_VERSION} instead."
+                ) from exc
+            signature_note = f"signature check unavailable ({exc}); accepted on pinned SHA-256 match"
+        else:
+            if len(results) != len(sig_paths):
+                raise RuntimeError("Authenticode verification returned an unexpected result.")
+            for res in results:
+                err = evaluate_msrdpex_signature(res["status"], res["subject"])
+                if err:
+                    raise RuntimeError(f"Refusing {os.path.basename(res['path'])} from {asset_name}: {err}.")
+            signature_verified = True
+
+        extracted: list[str] = []
+        for fname, src_path in staged.items():
+            final = os.path.join(dest, os.path.basename(src_path))
+            os.replace(src_path, final)
+            extracted.append(final)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
     lic_path = os.path.join(dest, "LICENSE-MsRdpEx.txt")
     with open(lic_path, "w", encoding="utf-8") as f:
         f.write(_MSRDPEX_MIT_LICENSE)
 
     exe_path = os.path.join(dest, "mstscex.exe")
-    dll_path = os.path.join(dest, "MsRdpEx.dll")
-    if not (os.path.isfile(exe_path) and os.path.isfile(dll_path)):
-        raise RuntimeError(f"Archive {asset_name} did not contain mstscex.exe and MsRdpEx.dll.")
 
     return {
         "ok": True,
@@ -232,6 +338,10 @@ def download_msrdpex(
         "version": tag,
         "arch": target_arch,
         "sha256": actual_sha256,
+        "pinned": is_pinned,
+        "signature_verified": signature_verified,
+        "signer": MSRDPEX_SIGNER_ORG if signature_verified else None,
+        **({"signature_note": signature_note} if signature_note else {}),
         "source_url": zip_url,
         "mstscex_path": exe_path,
         "install_dir": dest,
@@ -336,7 +446,9 @@ def get_child_session_status(port: int = DEFAULT_CHILD_PORT) -> dict[str, Any]:
         "msrdpex_installed": mstscex is not None,
         "mstscex_path": mstscex,
         "rdp_path": _child_rdp_path(),
-        "autostart_installed": os.path.exists(lnk_path),
+        "autostart_installed": child_autostart_installed(),
+        "autostart_shortcut_installed": os.path.exists(lnk_path),
+        "autostart_registry_installed": _autostart_registry_installed(),
         "autostart_path": lnk_path,
         "child_server_url": child_url,
         "child_server_reachable": reachable,
@@ -486,6 +598,77 @@ def install_child_autostart(port: int = DEFAULT_CHILD_PORT) -> dict[str, Any]:
         "run_registry_installed": run_reg_installed,
         "port": int(cfg["port"]),
         "command": f'"{pythonw}" {worker_args}',
+        "uninstall_hint": "Run `prismdesk uninstall-child-autostart` or remote_target(action='uninstall_child_autostart') to remove.",
+    }
+
+
+_RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def _autostart_registry_installed() -> bool:
+    """Return True if the HKCU Run value for the Child Session worker exists."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY_PATH, 0, winreg.KEY_READ) as key:
+            winreg.QueryValueEx(key, RUN_REG_VALUE_NAME)
+        return True
+    except (FileNotFoundError, OSError):
+        return False
+
+
+def child_autostart_installed() -> bool:
+    """Return True if either the Startup shortcut or the HKCU Run entry is present."""
+    return os.path.exists(_startup_lnk_path()) or _autostart_registry_installed()
+
+
+def _delete_autostart_registry_value() -> bool:
+    """Delete the HKCU Run value. Returns True if a value was removed, False if absent."""
+    if sys.platform != "win32":
+        return False
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, RUN_REG_VALUE_NAME)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def uninstall_child_autostart() -> dict[str, Any]:
+    """Remove the Child Session Startup shortcut and HKCU Run entry (safe to call repeatedly).
+
+    Leaves %LOCALAPPDATA%\\PrismDesk (child_session.json token, logs, MsRdpEx cache) untouched.
+    """
+    lnk_path = _startup_lnk_path()
+    shortcut_removed = False
+    errors: list[str] = []
+    if os.path.exists(lnk_path):
+        try:
+            os.remove(lnk_path)
+            shortcut_removed = True
+        except OSError as exc:
+            errors.append(f"shortcut: {exc}")
+
+    run_reg_removed = False
+    try:
+        run_reg_removed = _delete_autostart_registry_value()
+    except OSError as exc:
+        errors.append(f"registry: {exc}")
+
+    still_installed = child_autostart_installed()
+    return {
+        "ok": not still_installed,
+        "shortcut_removed": shortcut_removed,
+        "run_registry_removed": run_reg_removed,
+        "autostart_installed": still_installed,
+        "autostart_path": lnk_path,
+        "run_registry_value": f"HKCU\\{_RUN_KEY_PATH}\\{RUN_REG_VALUE_NAME}",
+        "data_dir_kept": _child_data_dir(),
+        **({"errors": errors} if errors else {}),
     }
 
 

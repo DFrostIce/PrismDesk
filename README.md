@@ -102,7 +102,7 @@ PrismDesk does **not** commit third-party `.exe`/`.dll` binaries. To use native 
    Add-Type -MemberDefinition '[DllImport("wtsapi32.dll")] public static extern bool WTSEnableChildSessions(bool bEnable);' -Name Wts -Namespace Native
    [Native.Wts]::WTSEnableChildSessions($true)
    ```
-   *Note: When launching a Child Session, PrismDesk installs a Child-Session-only Startup entry (`%APPDATA%\...\Startup\PrismDesk-ChildSession.lnk` and `HKCU\...\Run\PrismDeskChildSession`) that verifies `current_session_id == WTSGetChildSessionId()` and exits immediately on your normal Console or standard RDP sessions.*
+   *Note: When launching a Child Session, PrismDesk installs a Child-Session-only Startup entry (`%APPDATA%\...\Startup\PrismDesk-ChildSession.lnk` and `HKCU\...\Run\PrismDeskChildSession`) that verifies `current_session_id == WTSGetChildSessionId()` and exits immediately on your normal Console or standard RDP sessions. In `supervised` mode PrismDesk asks for your approval (Allow/Cancel popup) before adding this entry; with `--no-bar` the AI cannot add it, so run `prismdesk install-child-autostart` yourself. Remove it anytime with `prismdesk uninstall-child-autostart` (or `remote_target(action="uninstall_child_autostart")`).*
 
 ---
 
@@ -131,13 +131,27 @@ Pass `"args": ["--show-bar"]` to show the Floating Command Bar immediately on st
 .\.venv\Scripts\prismdesk --http --host 127.0.0.1 --port 8765 --show-bar
 ```
 
-- When `--auth-token` / `PRISMDESK_AUTH_TOKEN` is omitted on loopback, PrismDesk generates a random per-session Bearer token and prints it to `stderr`.
+- When `--auth-token` / `PRISMDESK_AUTH_TOKEN` is omitted on loopback, PrismDesk generates a random per-session Bearer token. In an interactive console it prints it to `stderr`; when `stderr` is captured by another app, it saves it to `%LOCALAPPDATA%\PrismDesk\http_token_<port>.txt` and logs only the path and a short prefix.
+- Prefer `--auth-token-file <path>` (or `PRISMDESK_AUTH_TOKEN`) over `--auth-token`, because command-line arguments are visible to other local processes.
 - Non-loopback bindings (e.g., `--host 0.0.0.0`) **require** an explicit `--auth-token` / `PRISMDESK_AUTH_TOKEN`.
 - Pass `Authorization: Bearer <token>` on all HTTP endpoints:
   - MCP endpoint: `http://127.0.0.1:8765/mcp`
   - State snapshot: `GET http://127.0.0.1:8765/api/state`
   - Live desktop MJPEG stream: `GET http://127.0.0.1:8765/stream/mjpeg?fps=10&monitor=0`
   - Live steering injection: `POST http://127.0.0.1:8765/api/steer` (`Content-Type: application/json`, body `{"text": "click the blue tab", "source": "voice"}`)
+
+---
+
+## System Tray Icon & Activity Log
+
+While PrismDesk runs, a prism icon sits in the Windows notification area so a background server is never invisible:
+
+- **Color** shows the mode at a glance: blue = Supervised, amber = Hands-Free, violet = Guide, red with a pause symbol = paused.
+- **Hover** for mode, state (Idle/Working/Paused), transport (stdio or HTTP address), and the last tool call.
+- **Click** (left or right) for details, recent activity, and actions: *Open live activity log* (a console that follows the log), *Open Child Session worker log*, *Open logs folder*, *Show/hide Command Bar*, *Pause AI control*, and *Switch to Guide mode*. Double-click opens the live log.
+- The tray can only pause or reduce permissions; it never resumes control or enables Hands-Free, so an agent clicking it cannot escalate itself.
+
+Each PrismDesk process writes an activity log to `%LOCALAPPDATA%\PrismDesk\logs\prismdesk-<pid>.log` (tool name, outcome, and duration per call; never arguments, typed text, or screen content; 1 MB per file, kept 7 days). Use `--no-tray` and `--no-log-file` to turn these off. The Child Session worker runs without a tray icon.
 
 ---
 
@@ -157,14 +171,18 @@ Pass `"args": ["--show-bar"]` to show the Floating Command Bar immediately on st
 |---|---|---|
 | `doctor` | — | Subcommand: run environment diagnostics & print ready-to-paste MCP client config (`--json`, `--no-speech`) |
 | `setup-msrdpex` | — | Subcommand: download & SHA-256 verify Devolutions `MsRdpEx` (`--version`, `--arch`, `--force`) |
+| `install-child-autostart` | — | Subcommand: add the Child-Session-only worker to Windows Startup (`--port`) |
+| `uninstall-child-autostart` | — | Subcommand: remove the Child Session Startup shortcut & HKCU Run entry |
 | `--http` | `false` | Run Streamable HTTP server instead of `stdio` |
 | `--host` | `127.0.0.1` | Bind address for `--http` (non-loopback requires `--auth-token`) |
 | `--port` | `8765` | Port for `--http` |
 | `--auth-token` | auto | Bearer token for `--http` (env: `PRISMDESK_AUTH_TOKEN`) |
+| `--auth-token-file` | — | Read the `--http` Bearer token from a file instead of the command line |
 | `--hands-free` | `false` | Start in unattended Hands-Free mode (Double-`Esc` still stops) |
 | `--guide` | `false` | Start in read-only Guide mode (AI can see & draw `overlay_draw` guides; all input/launch actions blocked) |
 | `--exclude-app` | password managers | Process name(s) to mask/redact from captures (repeatable or comma-separated, e.g. `--exclude-app signal.exe`; env: `PRISMDESK_EXCLUDE_APPS`; also configurable live via `set_control_mode(exclude_apps=...)`) |
 | `--no-default-exclude-apps` | `false` | Disable the built-in password manager capture redaction list |
+| `--allow-private-clipboard` | `false` | Let the AI read clipboard content marked private by the copying app or copied from an excluded app (withheld by default) |
 | `--cursor-speed` | `balanced` | Cursor pacing: `fast`, `balanced` (5200 pts/s), or `deliberate` (2600 pts/s) |
 | `--show-bar` | `false` | Show the Floating Command Bar on startup |
 | `--no-bar` | `false` | Disable the Floating Command Bar & confirmation popups (pure headless) |
@@ -175,6 +193,8 @@ Pass `"args": ["--show-bar"]` to show the Floating Command Bar immediately on st
 | `--max-batch-actions` | `4000` | Max actions allowed per batched tool call across `act`, `bg_action`, and `browser_act` (1..100000; env: `PRISMDESK_MAX_BATCH_ACTIONS`) |
 | `--max-dim` | `1920` | Default canonical max dimension in px (`0` = unscaled; env: `PRISMDESK_MAX_DIM`) |
 | `--default-format` | `jpeg` | Default screenshot format: `jpeg`, `webp`, `png` (env: `PRISMDESK_DEFAULT_FORMAT`) |
+| `--no-tray` | `false` | Do not show the system tray icon |
+| `--no-log-file` | `false` | Do not write the activity log under `%LOCALAPPDATA%\PrismDesk\logs` |
 | `--dry-run` | `false` | Do not inject OS input events (for testing) |
 | `--log-level` | `WARNING` | Stderr logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 
