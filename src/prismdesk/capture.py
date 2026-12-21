@@ -5,12 +5,13 @@ from __future__ import annotations
 import contextlib
 import io
 import math
+import ntpath
 import os
 import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -78,7 +79,7 @@ def parse_exclude_apps(
         elif tok in ("defaults", "default"):
             out.update(DEFAULT_SENSITIVE_APPS)
         else:
-            name = os.path.basename(tok)
+            name = ntpath.basename(tok)  # Windows paths; also splits '/'
             if not name.endswith(".exe"):
                 name = f"{name}.exe"
             out.add(name)
@@ -89,7 +90,7 @@ def matches_excluded_app(process_name: str, excluded: set[str]) -> bool:
     """Return True if ``process_name`` matches any entry in ``excluded``."""
     if not excluded or not process_name:
         return False
-    norm = os.path.basename(str(process_name).strip().lower())
+    norm = ntpath.basename(str(process_name).strip().lower())  # Windows paths; also splits '/'
     if not norm:
         return False
     if norm in excluded:

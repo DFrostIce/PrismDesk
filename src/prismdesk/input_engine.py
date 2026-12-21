@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import math
+import ntpath
 import os
 import subprocess
 import sys
@@ -1159,7 +1160,7 @@ _SENSITIVE_SHELL_NAMES = {
 def is_sensitive_launch_target(target: str) -> bool:
     """Return True if target invokes a command shell or system registry utility."""
     cleaned = target.strip().strip('"').strip("'")
-    base = os.path.basename(cleaned).lower()
+    base = ntpath.basename(cleaned).lower()  # Windows paths; also splits '/'
     return base in _SENSITIVE_SHELL_NAMES or base.endswith((".bat", ".cmd", ".ps1"))
 
 
@@ -1168,22 +1169,27 @@ def launch_application(target: str, args: list[str] | None = None) -> dict[str, 
     cleaned = target.strip()
     if not cleaned:
         raise ValueError("launch target cannot be empty.")
-    if sys.platform != "win32":
-        raise RuntimeError("launch_application is only supported on Windows.")
 
+    # Validate before the platform check so the security rules are testable on any OS.
     lower = cleaned.lower()
     if cleaned.startswith("\\\\") or cleaned.startswith("//"):
         raise ValueError("Launching UNC network paths is blocked for security.")
     if any(lower.endswith(ext) for ext in _BLOCKED_SCRIPT_EXTS):
         raise ValueError(f"Launching script/executable extension in {cleaned!r} is blocked for security.")
 
-    if "://" in cleaned or lower.startswith(("ms-", "mailto:", "javascript:", "vbscript:", "file:")):
+    is_uri = "://" in cleaned or lower.startswith(("ms-", "mailto:", "javascript:", "vbscript:", "file:"))
+    if is_uri:
         if args:
             raise ValueError("URI targets cannot accept command-line args.")
         if not lower.startswith(_SAFE_URI_SCHEMES):
             raise ValueError(
                 f"Blocked URI scheme in {cleaned!r}. Allowed schemes: http://, https://, ms-settings:, mailto:"
             )
+
+    if sys.platform != "win32":
+        raise RuntimeError("launch_application is only supported on Windows.")
+
+    if is_uri:
         os.startfile(cleaned)  # type: ignore[attr-defined]
         return {"ok": True, "target": cleaned, "method": "shell_uri"}
 

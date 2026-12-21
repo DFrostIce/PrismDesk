@@ -110,7 +110,9 @@ BI_RGB = 0
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
 LRESULT = ctypes.c_ssize_t
-WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+# ctypes.WINFUNCTYPE is Windows-only; CFUNCTYPE keeps this module importable elsewhere (tests).
+_WINFUNCTYPE = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)
+WNDPROC = _WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 
 NAMED_COLORS: dict[str, tuple[int, int, int]] = {
     "cyan": (103, 232, 249),     # Ice Cyan (PrismDesk primary)
