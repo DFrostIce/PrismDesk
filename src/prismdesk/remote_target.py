@@ -921,11 +921,12 @@ class RemoteTargetClient:
                 "child_session": st,
             }
 
-        install_child_autostart(port=port)
         token = _read_child_token()
         target_url = f"http://127.0.0.1:{int(port)}/mcp"
 
         if st["child_server_reachable"] and st.get("child_display_connected"):
+            install_child_autostart(port=port)
+            token = _read_child_token()
             if headless:
                 set_child_window_headless(True)
             conn = self.connect(target_url, auth_token=token)
@@ -950,6 +951,9 @@ class RemoteTargetClient:
                 ),
                 "child_session": st,
             }
+
+        install_child_autostart(port=port)
+        token = _read_child_token()
 
         rdp_path = write_child_rdp_file(width=1920, height=1080)
         subprocess.Popen(

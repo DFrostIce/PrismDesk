@@ -272,9 +272,11 @@ class Win32InputEngine:
         self,
         dry_run: bool = False,
         cursor_speed: CursorSpeedPreset = "balanced",
+        exclude_apps_provider: Any | None = None,
     ) -> None:
         self.dry_run = dry_run
         self.cursor_speed: CursorSpeedPreset = cursor_speed
+        self._exclude_apps_provider = exclude_apps_provider
         self._lock = threading.Lock()
         self._held_vks: list[int] = []
         self._held_buttons: list[str] = []
@@ -524,7 +526,12 @@ class Win32InputEngine:
                 # Never re-write private clipboard content (e.g. a password copied from a password
                 # manager): restoring it would drop its privacy markers, putting it into Clipboard
                 # History and defeating the manager's auto-clear.
-                saved = clipboard_get_guarded(None)
+                excl = (
+                    self._exclude_apps_provider()
+                    if callable(self._exclude_apps_provider)
+                    else None
+                )
+                saved = clipboard_get_guarded(excl)
                 prev_clip = None if saved["withheld"] else saved["text"]
             except Exception:
                 prev_clip = None
@@ -1179,24 +1186,49 @@ _SENSITIVE_EXTS = (
 )
 
 
-def _launch_token_is_sensitive(token: str) -> bool:
-    cleaned = str(token or "").strip().strip('"').strip("'")
+_PROXY_LAUNCH_PROGRAMS = {
+    "cmd", "powershell", "pwsh", "powershell_ise", "wt", "conhost",
+    "wscript", "cscript", "mshta", "bash", "sh", "wsl", "wslhost",
+    "runas", "psexec", "psexec64", "forfiles", "pcalua", "start",
+}
+
+
+def _normalize_launch_basename(token: str) -> tuple[str, str]:
+    """Return ``(basename_lower, stem_without_exe)`` stripped of quotes and Windows trailing dots/spaces."""
+    cleaned = str(token or "").strip().strip('"').strip("'").rstrip(". ")
     if not cleaned:
-        return False
-    base = ntpath.basename(cleaned).lower()  # Windows paths; also splits '/'
+        return ("", "")
+    base = ntpath.basename(cleaned).rstrip(". ").lower()
     stem = base[:-4] if base.endswith(".exe") else base
-    return stem in _SENSITIVE_PROGRAMS or base.endswith(_SENSITIVE_EXTS)
+    return (base, stem)
+
+
+def _launch_token_is_sensitive(token: str, *, allow_bare_program: bool = True) -> bool:
+    base, stem = _normalize_launch_basename(token)
+    if not base:
+        return False
+    if base.endswith(_SENSITIVE_EXTS):
+        return True
+    if stem in _SENSITIVE_PROGRAMS:
+        if allow_bare_program or base.endswith((".exe", ".com")):
+            return True
+    return False
 
 
 def is_sensitive_launch_target(target: str, args: list[str] | None = None) -> bool:
     """Return True if launching ``target`` (with ``args``) can run commands, change system
     configuration, install software, or download files.
 
-    Arguments are checked too, so ``explorer.exe evil.bat`` or ``conhost.exe cmd`` still prompt.
+    Arguments are checked too: script/installer extensions and explicit sensitive ``.exe`` binaries
+    always trigger confirmation, and proxy launchers (like ``conhost.exe cmd``) also check bare
+    program names without causing false positives on ordinary words (like ``notepad.exe at`` or
+    ``explorer.exe C:\\projects\\net``).
     """
-    if _launch_token_is_sensitive(target):
+    if _launch_token_is_sensitive(target, allow_bare_program=True):
         return True
-    return any(_launch_token_is_sensitive(a) for a in (args or []))
+    _, target_stem = _normalize_launch_basename(target)
+    is_proxy = target_stem in _PROXY_LAUNCH_PROGRAMS
+    return any(_launch_token_is_sensitive(a, allow_bare_program=is_proxy) for a in (args or []))
 
 
 def launch_application(target: str, args: list[str] | None = None) -> dict[str, Any]:
@@ -1207,9 +1239,10 @@ def launch_application(target: str, args: list[str] | None = None) -> dict[str, 
 
     # Validate before the platform check so the security rules are testable on any OS.
     lower = cleaned.lower()
+    lower_nodot = lower.rstrip(". ")
     if cleaned.startswith("\\\\") or cleaned.startswith("//"):
         raise ValueError("Launching UNC network paths is blocked for security.")
-    if any(lower.endswith(ext) for ext in _BLOCKED_SCRIPT_EXTS):
+    if any(lower_nodot.endswith(ext) for ext in _BLOCKED_SCRIPT_EXTS):
         raise ValueError(f"Launching script/executable extension in {cleaned!r} is blocked for security.")
 
     is_uri = "://" in cleaned or lower.startswith(("ms-", "mailto:", "javascript:", "vbscript:", "file:"))

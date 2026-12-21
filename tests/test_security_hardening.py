@@ -109,6 +109,25 @@ def test_type_via_clipboard_never_rewrites_private_clipboard(monkeypatch):
     assert writes == ["typed text", "old"]  # normal content is restored as before
 
 
+def test_type_via_clipboard_passes_runtime_exclude_apps(rt, monkeypatch):
+    seen_exclude = []
+    rt.input_engine.dry_run = False
+    monkeypatch.setattr(input_engine, "sys", types.SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(rt.input_engine, "_press_vk", lambda vk: None)
+    monkeypatch.setattr(rt.input_engine, "_release_vk", lambda vk: None)
+    monkeypatch.setattr(rt.input_engine, "_sleep_interruptible", lambda ms, safety: None)
+    monkeypatch.setattr(input_engine, "clipboard_set", lambda text: len(text))
+
+    def fake_guarded(apps):
+        seen_exclude.append(apps)
+        return {"text": "", "withheld": True, "reason": "excluded"}
+
+    monkeypatch.setattr(input_engine, "clipboard_get_guarded", fake_guarded)
+    rt.input_engine._type_via_clipboard("hello", None, None)
+    assert len(seen_exclude) == 1
+    assert seen_exclude[0] is not None and "1password.exe" in seen_exclude[0]
+
+
 def test_cli_allow_private_clipboard_flag():
     args = cli._build_parser().parse_args(["--allow-private-clipboard"])
     assert args.allow_private_clipboard is True
@@ -137,15 +156,23 @@ def test_ordinary_targets_do_not_prompt(target):
 
 def test_sensitive_arguments_are_checked():
     assert is_sensitive_launch_target("explorer.exe", [r"C:\temp\evil.bat"]) is True
+    assert is_sensitive_launch_target("explorer.exe", ["cmd.exe"]) is True
     assert is_sensitive_launch_target("conhost.exe", ["cmd.exe", "/c", "dir"]) is True
+    assert is_sensitive_launch_target("conhost.exe", ["cmd", "/c", "dir"]) is True
     assert is_sensitive_launch_target("notepad.exe", ["notes.txt"]) is False
+    # Benign short args like "at" or folder paths ending in "net" must not false-positive
+    assert is_sensitive_launch_target("notepad.exe", ["at"]) is False
+    assert is_sensitive_launch_target("explorer.exe", [r"C:\projects\net"]) is False
+    # Trailing-dot Windows bypasses must still be caught
+    assert is_sensitive_launch_target("cmd.exe.") is True
+    assert is_sensitive_launch_target("run.ps1. ") is True
 
 
-def test_js_files_are_blocked_like_other_script_host_types(monkeypatch):
-    # Pretend to be Windows so validation runs; it raises before anything could launch.
-    monkeypatch.setattr(input_engine, "sys", types.SimpleNamespace(platform="win32"))
+def test_js_files_are_blocked_like_other_script_host_types():
     with pytest.raises(ValueError):
         launch_application("payload.js")
+    with pytest.raises(ValueError):
+        launch_application("payload.js.")
 
 
 def test_sensitive_launch_refused_without_approval_ui(rt):

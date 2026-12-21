@@ -407,6 +407,7 @@ class FloatingCommandBar:
         on_clear_overlays: Callable[[], None] | None = None,
         on_user_message: Callable[[str, str], None] | None = None,
         on_stop_ai: Callable[[], None] | None = None,
+        on_tray_command: Callable[[str], None] | None = None,
     ) -> None:
         self.enabled = enabled and (sys.platform == "win32")
         self.exclude_bar_from_capture = (
@@ -424,11 +425,13 @@ class FloatingCommandBar:
         self._on_clear_overlays = on_clear_overlays
         self._on_user_message = on_user_message
         self._on_stop_ai = on_stop_ai
+        self._on_tray_command = on_tray_command
 
         self._queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
         self._running = False
+        self._qt_backend = False
         self._hwnds_lock = threading.Lock()
         self._hwnds: set[int] = set()
         self._mode: ControlMode = "supervised"
@@ -446,6 +449,17 @@ class FloatingCommandBar:
     @property
     def pip_visible(self) -> bool:
         return self._pip_visible
+
+    @property
+    def is_qt_backend(self) -> bool:
+        return self._running and self._qt_backend
+
+    def send_tray_status(self, status: dict[str, Any]) -> bool:
+        """Push a system tray status snapshot into the shared Qt Glass UI process (0 MB extra RAM)."""
+        if not (self._running and self._qt_backend):
+            return False
+        self._queue.put(("tray_status", status))
+        return True
 
     def stop_pip_stream(self) -> None:
         self._mjpeg_stop.set()
@@ -591,7 +605,7 @@ class FloatingCommandBar:
             return set(self._hwnds)
 
     def start(self) -> bool:
-        if not self.enabled:
+        if not self.enabled or sys.platform != "win32":
             return False
         if self._thread is not None and self._thread.is_alive():
             return self._running
@@ -720,27 +734,32 @@ class FloatingCommandBar:
                     from .glass_ui import run_glass_subprocess_bridge
 
                     used_qt = True
+                    self._qt_backend = True
                     run_glass_subprocess_bridge(self)
                 except Exception:
                     used_qt = False
+                    self._qt_backend = False
             if not used_qt:
+                self._qt_backend = False
                 self._run_tk_session()
         finally:
             # Ensure all UI widget closures are freed on the owning UI thread.
             gc.collect()
             self._running = False
+            self._qt_backend = False
             with self._hwnds_lock:
                 self._hwnds.clear()
 
     def _run_tk_session(self) -> None:
         try:
             import tkinter as tk
+
+            root = tk.Tk()
         except Exception:
             self._running = False
             self._ready.set()
             return
 
-        root = tk.Tk()
         root.withdraw()
 
         # Build the Floating PrismDesk Command Bar window (Tkinter fallback)

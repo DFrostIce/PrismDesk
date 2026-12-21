@@ -131,6 +131,22 @@ def test_launch_child_session_skips_prompt_when_child_sessions_disabled(rt):
     mock_launch.assert_called_once()
 
 
+def test_launch_child_session_skips_prompt_when_msrdpex_missing(rt):
+    rt.control_bar.enabled = True
+    st = {
+        "child_sessions_enabled": True,
+        "msrdpex_installed": False,
+        "child_server_reachable": False,
+    }
+    with patch("prismdesk.server.get_child_session_status", return_value=st), patch.object(
+        rt.remote, "launch_child_session", return_value={"ok": False, "error": "msrdpex missing"}
+    ) as mock_launch, patch.object(rt.control_bar, "request_confirmation") as mock_conf:
+        res = _payload(rt._remote_target_sync("launch_child_session", None, None, None, 8766, 4096))
+    assert res["ok"] is False
+    mock_conf.assert_not_called()
+    mock_launch.assert_called_once()
+
+
 def test_guide_mode_still_blocks_install(rt):
     rt.safety.set_mode("guide")
     with patch("prismdesk.server.install_child_autostart") as mock_install:

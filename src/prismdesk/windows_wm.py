@@ -44,6 +44,8 @@ if sys.platform == "win32":
     _kernel32.GlobalAlloc.restype = wt.HGLOBAL
     _kernel32.GlobalLock.argtypes = [wt.HGLOBAL]
     _kernel32.GlobalLock.restype = ctypes.c_void_p
+    _kernel32.GlobalSize.argtypes = [wt.HGLOBAL]
+    _kernel32.GlobalSize.restype = ctypes.c_size_t
     _kernel32.GlobalUnlock.argtypes = [wt.HGLOBAL]
     _kernel32.GlobalUnlock.restype = wt.BOOL
     _kernel32.GlobalFree.argtypes = [wt.HGLOBAL]
@@ -450,6 +452,8 @@ def clipboard_get_guarded(exclude_apps: set[str] | None = None) -> dict[str, Any
                 continue
             h = _user32.GetClipboardData(fmt)
             if not h:
+                continue
+            if int(_kernel32.GlobalSize(h) or 0) < 4:
                 continue
             p = _kernel32.GlobalLock(h)
             if not p:

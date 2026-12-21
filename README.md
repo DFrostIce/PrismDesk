@@ -140,13 +140,30 @@ Pass `"args": ["--show-bar"]` to show the Floating Command Bar immediately on st
   - Live desktop MJPEG stream: `GET http://127.0.0.1:8765/stream/mjpeg?fps=10&monitor=0`
   - Live steering injection: `POST http://127.0.0.1:8765/api/steer` (`Content-Type: application/json`, body `{"text": "click the blue tab", "source": "voice"}`)
 
+### Controlling Remote RDP Sessions & VMs
+
+To control any remote Windows RDP session (remote PC, Windows Server, VM, or Cloud PC) without hijacking your local cursor, **the PrismDesk MCP server must be started inside that remote machine's active RDP session first**:
+
+1. Inside the remote RDP session, start PrismDesk in authenticated HTTP mode:
+   ```powershell
+   prismdesk --http --host 0.0.0.0 --port 8765 --auth-token-file C:\path\to\token.txt --hands-free --no-bar
+   ```
+2. From your local MCP client / local PrismDesk instance, connect to it:
+   ```text
+   remote_target(action="connect", remote_url="http://<remote-ip>:8765/mcp", auth_token="<token>")
+   ```
+
+*Notes:*
+- Driving a local `mstsc.exe` window purely from the outside without running PrismDesk on the remote machine is not supported for zero-steal control (because `mstsc.exe` does not expose remote UIA trees and requires foreground focus for clicks).
+- Keep the remote RDP session connected and do not minimize the `mstsc.exe` client window (minimizing or disconnecting causes Windows to switch the remote display to `WinDisc` and pause GUI rendering, unless `RemoteDesktop_SuppressWhenMinimized = 2` is configured in the Windows registry). For local same-PC isolation, use built-in **Windows Child Sessions** above, which automatically keeps the loopback RDP window active off-screen.
+
 ---
 
 ## System Tray Icon & Activity Log
 
 While PrismDesk runs, a prism icon sits in the Windows notification area so a background server is never invisible:
 
-- **Color** shows the mode at a glance: blue = Supervised, amber = Hands-Free, violet = Guide, red with a pause symbol = paused.
+- **Color** shows the mode at a glance: cyan = Supervised, gold = Hands-Free, violet = Guide, rose with a pause symbol = paused.
 - **Hover** for mode, state (Idle/Working/Paused), transport (stdio or HTTP address), and the last tool call.
 - **Click** (left or right) for details, recent activity, and actions: *Open live activity log* (a console that follows the log), *Open Child Session worker log*, *Open logs folder*, *Show/hide Command Bar*, *Pause AI control*, and *Switch to Guide mode*. Double-click opens the live log.
 - The tray can only pause or reduce permissions; it never resumes control or enables Hands-Free, so an agent clicking it cannot escalate itself.
@@ -173,6 +190,8 @@ Each PrismDesk process writes an activity log to `%LOCALAPPDATA%\PrismDesk\logs\
 | `setup-msrdpex` | — | Subcommand: download & SHA-256 verify Devolutions `MsRdpEx` (`--version`, `--arch`, `--force`) |
 | `install-child-autostart` | — | Subcommand: add the Child-Session-only worker to Windows Startup (`--port`) |
 | `uninstall-child-autostart` | — | Subcommand: remove the Child Session Startup shortcut & HKCU Run entry |
+| `install-browser` | — | Subcommand (optional fallback): download & Authenticode-verify lightweight `chrome-headless-shell` (`--full` for full Chrome for Testing, `--channel`, `--force`) |
+| `uninstall-browser` | — | Subcommand: remove PrismDesk's optional managed browser cache |
 | `--http` | `false` | Run Streamable HTTP server instead of `stdio` |
 | `--host` | `127.0.0.1` | Bind address for `--http` (non-loopback requires `--auth-token`) |
 | `--port` | `8765` | Port for `--http` |

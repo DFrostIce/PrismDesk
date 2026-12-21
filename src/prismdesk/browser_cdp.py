@@ -19,6 +19,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -27,6 +28,12 @@ from typing import Any, Literal
 import httpx
 from PIL import Image
 
+from .browser_installer import (
+    auto_install_enabled,
+    find_managed_browser_executable,
+    install_managed_browser,
+    is_headless_shell_executable,
+)
 from .capture import CapturedFrame, ImageFormat, MIME_TYPES, draw_som_marks, encode_image
 
 BrowserActionKind = Literal[
@@ -54,6 +61,8 @@ BROWSER_CANDIDATES: list[str] = [
     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+    r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe",
 ]
 
 _VK_MAP: dict[str, int] = {
@@ -251,20 +260,72 @@ def _validate_browser_url(url: str) -> str:
 
 
 def find_browser_executable() -> str | None:
-    """Locate an installed Chromium-based browser (Chrome or Edge)."""
-    local_app = os.environ.get("LOCALAPPDATA") or ""
-    candidates = list(BROWSER_CANDIDATES)
-    if local_app:
-        candidates.append(os.path.join(local_app, "Google", "Chrome", "Application", "chrome.exe"))
-        candidates.append(os.path.join(local_app, "Microsoft", "Edge", "Application", "msedge.exe"))
+    """Locate a compatible Chromium browser across Windows, macOS, and Linux.
+
+    Discovery order:
+      1. ``PRISMDESK_BROWSER_PATH`` explicit override
+      2. Installed system browser (Chrome, Edge, Brave, Chromium) — 0 MB download
+      3. Optional PrismDesk managed browser (``chrome-headless-shell`` or Chrome for Testing)
+    """
+    override = os.environ.get("PRISMDESK_BROWSER_PATH", "").strip()
+    if override and os.path.isfile(override):
+        return override
+
+    candidates: list[str] = []
+    if sys.platform == "win32":
+        candidates.extend(BROWSER_CANDIDATES)
+        local_app = os.environ.get("LOCALAPPDATA") or ""
+        if local_app:
+            candidates.append(os.path.join(local_app, "Google", "Chrome", "Application", "chrome.exe"))
+            candidates.append(os.path.join(local_app, "Microsoft", "Edge", "Application", "msedge.exe"))
+            candidates.append(os.path.join(local_app, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"))
+    elif sys.platform == "darwin":
+        candidates.extend([
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ])
+
     for path in candidates:
         if os.path.exists(path):
             return path
-    for name in ("chrome", "msedge", "chromium"):
+    for name in (
+        "chrome",
+        "google-chrome",
+        "google-chrome-stable",
+        "msedge",
+        "microsoft-edge",
+        "chromium",
+        "chromium-browser",
+        "brave",
+        "brave-browser",
+    ):
         found = shutil.which(name)
         if found:
             return found
+
+    managed = find_managed_browser_executable()
+    if managed:
+        return managed
     return None
+
+
+def ensure_browser_executable(*, auto_install: bool | None = None) -> str:
+    """Return a Chromium executable path, optionally installing lightweight ``chrome-headless-shell`` only if none exists."""
+    exe = find_browser_executable()
+    if exe:
+        return exe
+    allow = auto_install_enabled() if auto_install is None else bool(auto_install)
+    if allow:
+        res = install_managed_browser()
+        installed = str(res.get("executable") or "").strip()
+        if installed and os.path.isfile(installed):
+            return installed
+    raise RuntimeError(
+        "No compatible Chromium browser found. Run `prismdesk install-browser` to install the lightweight "
+        "chrome-headless-shell fallback (or install Google Chrome / Microsoft Edge / Brave)."
+    )
 
 
 def _find_free_port() -> int:
@@ -553,11 +614,9 @@ class BackgroundBrowserCDP:
                 self._viewport_transform = None
                 self._apply_window_bounds_unlocked(self._window_rect)
             return
-        exe = find_browser_executable()
-        if not exe:
-            raise RuntimeError(
-                "No Chromium browser (Google Chrome or Microsoft Edge) found for background browser mode."
-            )
+        exe = ensure_browser_executable()
+        is_headless_shell = is_headless_shell_executable(exe)
+        effective_headless = True if is_headless_shell else headless
 
         norm_rect: tuple[int, int, int, int] | None = None
         if window_rect is not None:
@@ -571,8 +630,8 @@ class BackgroundBrowserCDP:
 
         for attempt in range(2):
             self._port = _find_free_port()
-            self._headless = headless
-            self._window_rect = norm_rect
+            self._headless = effective_headless
+            self._window_rect = norm_rect if not effective_headless else None
             self._viewport_transform = None
             self._viewport = (max(320, int(width)), max(240, int(height)))
 
@@ -583,16 +642,28 @@ class BackgroundBrowserCDP:
                 f"--window-size={self._viewport[0]},{self._viewport[1]}",
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--disable-extensions",
+                "--disable-sync",
+                "--disable-default-apps",
+                "--disable-component-update",
+                "--metrics-recording-only",
+                "--no-pings",
                 "--disable-background-networking",
                 "--disable-renderer-backgrounding",
                 "--disable-backgrounding-occluded-windows",
                 "--mute-audio",
             ]
-            if norm_rect is not None and not headless:
+            if norm_rect is not None and not effective_headless:
                 args.append(f"--window-position={norm_rect[0]},{norm_rect[1]}")
+            if sys.platform.startswith("linux"):
+                args.append("--disable-dev-shm-usage")
+                if os.environ.get("PRISMDESK_CDP_NO_SANDBOX", "").strip() == "1":
+                    args.append("--no-sandbox")
+            if effective_headless and (sys.platform.startswith("linux") or os.environ.get("CI")):
+                args.append("--disable-gpu")
             if os.environ.get("PRISMDESK_CDP_ALLOW_ELEVATED", "").strip() == "1":
                 args.append("--do-not-de-elevate")
-            if headless:
+            if effective_headless and not is_headless_shell:
                 args.append("--headless=new")
             args.append("about:blank")
 
@@ -606,7 +677,7 @@ class BackgroundBrowserCDP:
             )
 
             # Wait for DevTools HTTP endpoint (tolerate exit code 0 when Chromium de-elevates)
-            deadline = time.monotonic() + 10.0
+            deadline = time.monotonic() + 25.0
             ready = False
             profile_busy = False
             while time.monotonic() < deadline:

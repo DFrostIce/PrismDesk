@@ -13,6 +13,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  pytest-linux:
+    name: pytest (Ubuntu, Python 3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+      PRISMDESK_AUTO_INSTALL_BROWSER: "0"
+      PRISMDESK_CDP_NO_SANDBOX: "1"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6.3.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install PrismDesk and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" pytest-timeout pytest-github-actions-annotate-failures
+
+      - name: Syntax check
+        run: python -m compileall -q src tests
+
+      - name: Run off-Windows tests
+        run: python -m pytest -ra -v -W default --timeout=120
+
   pytest:
     name: pytest (Windows, Python ${{ matrix.python-version }})
     runs-on: windows-latest
@@ -24,6 +57,8 @@ jobs:
     env:
       PYTHONUTF8: "1"
       PYTHONUNBUFFERED: "1"
+      PRISMDESK_AUTO_INSTALL_BROWSER: "0"
+      PRISMDESK_CDP_NO_SANDBOX: "1"
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,7 +66,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6.3.0
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -42,8 +77,11 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]" pytest-timeout pytest-github-actions-annotate-failures
 
+      - name: Syntax check
+        run: python -m compileall -q src tests
+
       - name: Run tests
-        run: python -m pytest -ra -v --timeout=180 --junitxml=pytest-results.xml
+        run: python -m pytest -ra -v -W default --timeout=180 --junitxml=pytest-results.xml
 
       - name: Report test counts
         if: always()

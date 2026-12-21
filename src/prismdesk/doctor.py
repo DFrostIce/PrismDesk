@@ -12,6 +12,7 @@ from typing import Any
 
 from . import __version__, ensure_dpi_aware
 from .browser_cdp import find_browser_executable
+from .browser_installer import find_managed_browser_executable, read_managed_browser_manifest
 from .capture import DEFAULT_SENSITIVE_APPS, parse_exclude_apps
 from .coordination import resolve_data_dir
 from .coords import list_monitors
@@ -144,15 +145,21 @@ def run_doctor(*, check_speech: bool = True) -> dict[str, Any]:
         _add("Companion UI", "warn", "No GUI backend found (pure headless mode only)")
 
     # 5. Zero-Steal CDP Browser
+    managed_exe = find_managed_browser_executable()
     browser_exe = find_browser_executable()
-    if browser_exe:
-        _add("CDP Browser Pool", "ok", f"Chromium executable found: {browser_exe}")
+    if browser_exe and browser_exe != managed_exe:
+        _add("CDP Browser Pool", "ok", f"System Chromium ready: {browser_exe}")
+    elif managed_exe:
+        manifest = read_managed_browser_manifest() or {}
+        ver = manifest.get("version") or "managed"
+        var = manifest.get("variant") or "chrome-headless-shell"
+        _add("CDP Browser Pool", "ok", f"PrismDesk fallback browser ({var} {ver}): {managed_exe}")
     else:
         _add(
             "CDP Browser Pool",
             "warn",
-            "Neither Google Chrome nor Microsoft Edge found on standard paths",
-            "Install Google Chrome or Microsoft Edge for zero-steal browser_open / browser_act.",
+            "No system Chromium found (will auto-install lightweight chrome-headless-shell on first browser_open)",
+            "Optional: run `prismdesk install-browser` now (or install Chrome / Edge / Brave).",
         )
 
     # 6. Windows UI Automation

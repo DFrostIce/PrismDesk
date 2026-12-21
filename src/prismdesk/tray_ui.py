@@ -1,8 +1,11 @@
-"""PrismDesk system tray icon (child process; see prismdesk.tray.TrayController).
+"""PrismDesk Luminous Aurora system tray icon (embedded in glass_ui OR standalone child process).
 
-stdin:  one JSON status object per line from the PrismDesk process.
-stdout: one command per line (pause | guide | toggle_bar).
-Opening logs and folders is handled here, locally. EOF on stdin (PrismDesk exited) quits.
+When the Liquid Glass UI subprocess (``glass_ui.py``) is active, :class:`PrismTrayWidget` runs
+inside its existing ``QApplication`` so the tray adds zero extra process/RAM overhead. Under
+``--no-bar`` (or Tkinter fallback), ``python -m prismdesk.tray_ui`` hosts the exact same widget:
+- stdin:  one JSON status object per line from the PrismDesk process.
+- stdout: one command per line (pause | guide | toggle_bar).
+Opening logs and folders is handled locally. EOF on stdin (PrismDesk exited) quits.
 """
 
 from __future__ import annotations
@@ -13,16 +16,53 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
+# Luminous Aurora Refraction palette (matches PrismDesk Liquid Glass bar & overlays)
 MODE_COLORS = {
-    "supervised": "#38bdf8",  # sky
-    "hands_free": "#f59e0b",  # amber
-    "guide": "#a78bfa",  # violet
+    "supervised": "#67e8f9",  # Ice Cyan
+    "hands_free": "#fcd34d",  # Crystal Gold
+    "guide": "#c084fc",       # Prism Violet
 }
-PAUSED_COLOR = "#ef4444"
+PAUSED_COLOR = "#f472b6"      # Solar Rose
 MODE_LABELS = {"supervised": "Supervised", "hands_free": "Hands-Free", "guide": "Guide (read-only)"}
 _TOOLTIP_MAX = 127  # Windows notification-area tooltip limit
+
+TRAY_MENU_QSS = """
+QMenu {
+    background-color: #0b0f1a;
+    color: #e2e8f0;
+    border: 1px solid rgba(103, 232, 249, 0.34);
+    border-radius: 10px;
+    padding: 6px 4px;
+    font-family: "Segoe UI", sans-serif;
+    font-size: 9pt;
+}
+QMenu::item {
+    padding: 6px 18px 6px 14px;
+    margin: 1px 4px;
+    border-radius: 6px;
+    background-color: transparent;
+}
+QMenu::item:selected {
+    background-color: rgba(103, 232, 249, 0.16);
+    color: #f8fafc;
+}
+QMenu::item:disabled {
+    color: #94a3b8;
+    background-color: transparent;
+}
+QMenu::separator {
+    height: 1px;
+    background: rgba(103, 232, 249, 0.18);
+    margin: 5px 10px;
+}
+QMenu::right-arrow {
+    width: 8px;
+    height: 8px;
+    margin-right: 6px;
+}
+"""
 
 
 def _ago(ts: float | None, now: float | None = None) -> str:
@@ -137,66 +177,98 @@ def open_log_terminal(path: str, title: str) -> None:
     )
 
 
-def main() -> int:
-    try:
-        from PySide6.QtCore import QObject, Qt, Signal
-        from PySide6.QtGui import QAction, QColor, QCursor, QIcon, QPainter, QPainterPath, QPen, QPixmap
-        from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
-    except Exception as exc:  # pragma: no cover - depends on install
-        print(f"tray unavailable: {exc}", file=sys.stderr)
-        return 1
+def make_luminous_prism_icon(color: str, paused: bool):
+    """Render a faceted Luminous Aurora crystal prism QIcon (requires active QApplication)."""
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 
-    app = QApplication(sys.argv[:1])
-    app.setQuitOnLastWindowClosed(False)
-    if not QSystemTrayIcon.isSystemTrayAvailable():
-        return 2
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
 
-    def make_icon(color: str, paused: bool) -> QIcon:
-        pm = QPixmap(64, 64)
-        pm.fill(Qt.transparent)
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.Antialiasing)
-        prism = QPainterPath()
-        prism.moveTo(32, 5)
-        prism.lineTo(59, 55)
-        prism.lineTo(5, 55)
-        prism.closeSubpath()
-        p.setPen(QPen(QColor("#0f172a"), 3))
-        p.setBrush(QColor(color))
-        p.drawPath(prism)
-        facet = QPainterPath()
-        facet.moveTo(32, 5)
-        facet.lineTo(32, 55)
-        facet.lineTo(5, 55)
-        facet.closeSubpath()
+    accent = QColor(color)
+    deep = QColor("#0b1022")
+
+    # Outer faceted prism silhouette
+    prism = QPainterPath()
+    prism.moveTo(32, 4)
+    prism.lineTo(59, 55)
+    prism.lineTo(5, 55)
+    prism.closeSubpath()
+
+    # Iridescent refraction gradient fill
+    grad = QLinearGradient(QPointF(10, 8), QPointF(56, 56))
+    grad.setColorAt(0.0, accent.lighter(120))
+    grad.setColorAt(0.52, accent)
+    grad.setColorAt(1.0, QColor("#6366f1") if not paused else QColor("#be185d"))
+    p.setPen(QPen(deep, 3.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    p.setBrush(grad)
+    p.drawPath(prism)
+
+    # Bright crystalline left facet
+    left_facet = QPainterPath()
+    left_facet.moveTo(32, 6)
+    left_facet.lineTo(32, 54)
+    left_facet.lineTo(7, 54)
+    left_facet.closeSubpath()
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(255, 255, 255, 78))
+    p.drawPath(left_facet)
+
+    # Lower internal refraction facet
+    inner_facet = QPainterPath()
+    inner_facet.moveTo(32, 24)
+    inner_facet.lineTo(51, 54)
+    inner_facet.lineTo(13, 54)
+    inner_facet.closeSubpath()
+    p.setBrush(QColor(11, 15, 26, 62))
+    p.drawPath(inner_facet)
+
+    # Specular top-edge highlight
+    p.setPen(QPen(QColor(255, 255, 255, 190), 1.6, Qt.SolidLine, Qt.RoundCap))
+    p.drawLine(QPointF(32, 7), QPointF(11, 47))
+
+    if paused:
+        # High-contrast dark halo + crisp white pause bars
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(255, 255, 255, 70))
-        p.drawPath(facet)
-        if paused:
-            p.setBrush(QColor("#ffffff"))
-            p.drawRect(22, 30, 7, 18)
-            p.drawRect(35, 30, 7, 18)
-        p.end()
-        return QIcon(pm)
+        p.setBrush(QColor(11, 15, 26, 210))
+        p.drawRoundedRect(19, 27, 26, 24, 5, 5)
+        p.setBrush(QColor("#ffffff"))
+        p.drawRoundedRect(23, 30, 6, 18, 2, 2)
+        p.drawRoundedRect(35, 30, 6, 18, 2, 2)
 
-    class Bridge(QObject):
-        status = Signal(str)
-        closed = Signal()
+    p.end()
+    return QIcon(pm)
 
-    bridge = Bridge()
-    tray = QSystemTrayIcon()
-    menu = QMenu()
-    state: dict[str, Any] = {"status": {}, "icon_key": None}
 
-    def send(cmd: str) -> None:
-        try:
-            sys.stdout.write(cmd + "\n")
-            sys.stdout.flush()
-        except Exception:
-            pass
+class PrismTrayWidget:
+    """Reusable Luminous Aurora QSystemTrayIcon controller (works embedded in glass_ui or standalone)."""
 
-    def do_action(action_id: str) -> None:
-        st = state["status"]
+    def __init__(self, on_command: Callable[[str], None] | None = None) -> None:
+        from PySide6.QtWidgets import QMenu, QSystemTrayIcon
+
+        self._on_command = on_command
+        self._available = bool(QSystemTrayIcon.isSystemTrayAvailable())
+        self._tray = QSystemTrayIcon() if self._available else None
+        self._menu = QMenu() if self._available else None
+        self._status: dict[str, Any] = {}
+        self._icon_key: tuple[str, bool] | None = None
+
+        if self._available and self._tray is not None and self._menu is not None:
+            self._menu.setStyleSheet(TRAY_MENU_QSS)
+            self._tray.activated.connect(self._on_activated)
+            self._tray.setContextMenu(self._menu)
+            self._tray.setIcon(make_luminous_prism_icon(MODE_COLORS["supervised"], False))
+            self._tray.setToolTip("PrismDesk: starting…")
+            self._tray.show()
+
+    @property
+    def available(self) -> bool:
+        return self._available
+
+    def _do_action(self, action_id: str) -> None:
+        st = self._status
         if action_id == "open_log" and st.get("log_path"):
             open_log_terminal(st["log_path"], "PrismDesk activity log")
         elif action_id == "open_child_log" and st.get("child_log_path"):
@@ -207,48 +279,100 @@ def main() -> int:
                 os.makedirs(folder, exist_ok=True)
                 os.startfile(folder)  # type: ignore[attr-defined]
         elif action_id in ("pause", "guide", "toggle_bar"):
-            send(action_id)
+            if self._on_command:
+                self._on_command(action_id)
 
-    def fill(qmenu: QMenu, items: list[dict[str, Any]]) -> None:
+    def _fill_menu(self, qmenu: Any, items: list[dict[str, Any]]) -> None:
+        from PySide6.QtGui import QAction
+
         for item in items:
             kind = item["kind"]
             if kind == "separator":
                 qmenu.addSeparator()
             elif kind == "submenu":
-                fill(qmenu.addMenu(item["text"]), item["items"])
+                sub = qmenu.addMenu(item["text"])
+                sub.setStyleSheet(TRAY_MENU_QSS)
+                self._fill_menu(sub, item["items"])
             else:
                 act = QAction(item["text"], qmenu)
                 if kind == "info":
                     act.setEnabled(False)
                 else:
                     act.setEnabled(bool(item.get("enabled", True)))
-                    act.triggered.connect(lambda _=False, i=item["id"]: do_action(i))
+                    act.triggered.connect(lambda _=False, i=item["id"]: self._do_action(i))
                 qmenu.addAction(act)
 
-    def refresh() -> None:
-        st = state["status"]
+    def refresh(self) -> None:
+        if not self._available or self._tray is None or self._menu is None:
+            return
+        st = self._status
         key = (icon_color(st), bool(st.get("paused")))
-        if key != state["icon_key"]:
-            tray.setIcon(make_icon(*key))
-            state["icon_key"] = key
-        tray.setToolTip(build_tooltip(st))
-        if not menu.isVisible():
-            menu.clear()
-            fill(menu, build_menu_model(st))
+        if key != self._icon_key:
+            self._tray.setIcon(make_luminous_prism_icon(*key))
+            self._icon_key = key
+        self._tray.setToolTip(build_tooltip(st))
+        if not self._menu.isVisible():
+            self._menu.clear()
+            self._fill_menu(self._menu, build_menu_model(st))
+
+    def update_status(self, status: dict[str, Any]) -> None:
+        if isinstance(status, dict):
+            self._status = status
+            self.refresh()
+
+    def _on_activated(self, reason: Any) -> None:
+        from PySide6.QtGui import QCursor
+        from PySide6.QtWidgets import QSystemTrayIcon
+
+        if reason == QSystemTrayIcon.Trigger and self._menu is not None:
+            self.refresh()
+            # Use exec() rather than bare popup() so clicking outside dismisses reliably on Windows.
+            self._menu.exec(QCursor.pos())
+        elif reason == QSystemTrayIcon.DoubleClick:
+            self._do_action("open_log")
+
+    def hide(self) -> None:
+        if self._tray is not None:
+            try:
+                self._tray.hide()
+            except Exception:
+                pass
+
+
+def main() -> int:
+    try:
+        from PySide6.QtCore import QObject, Signal
+        from PySide6.QtWidgets import QApplication
+    except Exception as exc:  # pragma: no cover - depends on install
+        print(f"tray unavailable: {exc}", file=sys.stderr)
+        return 1
+
+    app = QApplication(sys.argv[:1])
+    app.setQuitOnLastWindowClosed(False)
+
+    def send(cmd: str) -> None:
+        try:
+            sys.stdout.write(cmd + "\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
+
+    widget = PrismTrayWidget(on_command=send)
+    if not widget.available:
+        return 2
+
+    class Bridge(QObject):
+        status = Signal(str)
+        closed = Signal()
+
+    bridge = Bridge()
 
     def on_status(line: str) -> None:
         try:
-            state["status"] = json.loads(line)
+            data = json.loads(line)
         except Exception:
             return
-        refresh()
-
-    def on_activated(reason) -> None:
-        if reason == QSystemTrayIcon.Trigger:  # left click: same menu as right click
-            refresh()
-            menu.popup(QCursor.pos())
-        elif reason == QSystemTrayIcon.DoubleClick:
-            do_action("open_log")
+        widget.update_status(data)
 
     def stdin_reader() -> None:
         for raw in sys.stdin:
@@ -259,14 +383,9 @@ def main() -> int:
 
     bridge.status.connect(on_status)
     bridge.closed.connect(app.quit)
-    tray.activated.connect(on_activated)
-    tray.setContextMenu(menu)
-    tray.setIcon(make_icon(MODE_COLORS["supervised"], False))
-    tray.setToolTip("PrismDesk: starting…")
-    tray.show()
     threading.Thread(target=stdin_reader, name="tray-stdin", daemon=True).start()
     rc = app.exec()
-    tray.hide()
+    widget.hide()
     return int(rc)
 
 

@@ -86,7 +86,8 @@ def test_file_logging_writes_info_without_making_stderr_chatty(tmp_path, monkeyp
         logging.getLogger("prismdesk.activity").info("tool demo ok in 3 ms")
         for h in root.handlers:
             h.flush()
-        assert "tool demo ok" in open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8") as fh:
+            assert "tool demo ok" in fh.read()
         assert "tool demo ok" not in stderr_handler.stream.getvalue()
     finally:
         for h in list(root.handlers):
@@ -202,10 +203,38 @@ def test_tray_process_starts_and_exits_when_prismdesk_exits():
         [sys.executable, "-m", "prismdesk.tray_ui"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    proc.stdin.write(json.dumps(_status()) + "\n")
-    proc.stdin.flush()
-    time.sleep(1.5)
-    proc.stdin.close()  # PrismDesk exiting closes the pipe
-    rc = proc.wait(timeout=20)
-    err = proc.stderr.read()
-    assert rc in (0, 2), err  # 2 = no notification area on this machine (e.g. some CI sessions)
+    try:
+        assert proc.stdin is not None and proc.stderr is not None
+        proc.stdin.write(json.dumps(_status()) + "\n")
+        proc.stdin.flush()
+        time.sleep(1.5)
+        proc.stdin.close()  # PrismDesk exiting closes the pipe
+        rc = proc.wait(timeout=20)
+        err = proc.stderr.read()
+        assert rc in (0, 2), err  # 2 = no notification area on this machine (e.g. some CI sessions)
+    finally:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="tray icon is Windows-only")
+def test_tray_controller_embedded_sink_avoids_second_process():
+    pushed: list[dict] = []
+    ctl = tray.TrayController(
+        lambda: _status(),
+        lambda _cmd: None,
+        interval_s=0.25,
+        embedded_sink=lambda st: pushed.append(st) or True,
+    )
+    try:
+        assert ctl.start() is True
+        assert ctl.embedded is True
+        assert ctl._proc is None  # zero extra subprocesses spawned
+        assert len(pushed) >= 1
+    finally:
+        ctl.stop()
+        assert ctl.running is False

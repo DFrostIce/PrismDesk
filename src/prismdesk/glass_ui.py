@@ -2049,6 +2049,18 @@ def run_glass_qt_session(controller: Any) -> None:
                     bar.set_status_line(txt, col)
                 elif cmd == "confirm":
                     approval_tray.add_request(payload)
+                elif cmd == "tray_status":
+                    if embedded_tray[0] is None:
+                        try:
+                            from .tray_ui import PrismTrayWidget
+
+                            embedded_tray[0] = PrismTrayWidget(
+                                on_command=getattr(controller, "_on_tray_command", None)
+                            )
+                        except Exception:
+                            embedded_tray[0] = False
+                    if embedded_tray[0] not in (None, False):
+                        embedded_tray[0].update_status(payload)
                 elif cmd == "mic_ready":
                     bar.mic_btn.set_listening(True)
                     bar.set_status_line(
@@ -2102,6 +2114,7 @@ def run_glass_qt_session(controller: Any) -> None:
         if pip.isVisible():
             pip.tick()
 
+    embedded_tray: list[Any] = [None]
     timer = QTimer()
     timer.timeout.connect(_poll)
     timer.start(16)
@@ -2113,6 +2126,11 @@ def run_glass_qt_session(controller: Any) -> None:
     finally:
         bar.stop_mic()
         timer.stop()
+        if embedded_tray[0] not in (None, False):
+            try:
+                embedded_tray[0].hide()
+            except Exception:
+                pass
         try:
             approval_tray.resolve_all(False, "shutdown")
             approval_tray.close()
@@ -2211,6 +2229,12 @@ def run_glass_subprocess_bridge(controller: Any) -> None:
                 elif etype == "stop_ai":
                     if controller._on_stop_ai:
                         controller._on_stop_ai()
+                elif etype == "tray_command":
+                    cmd_str = str(ev.get("command") or "").strip()
+                    if cmd_str in ("pause", "guide", "toggle_bar"):
+                        cb = getattr(controller, "_on_tray_command", None)
+                        if cb:
+                            cb(cmd_str)
                 elif etype == "confirm_done":
                     cid = str(ev.get("id", ""))
                     with confirm_lock:
@@ -2293,6 +2317,8 @@ def run_glass_subprocess_bridge(controller: Any) -> None:
                 elif cmd_name == "ai_status":
                     st, txt = payload
                     _emit_to_child({"cmd": "ai_status", "state": st, "text": txt})
+                elif cmd_name == "tray_status":
+                    _emit_to_child({"cmd": "tray_status", "status": payload})
                 elif cmd_name == "pip_update":
                     img_b = payload.get("image_bytes")
                     _emit_to_child(
@@ -2416,6 +2442,7 @@ def _run_subprocess_main() -> None:
             self._on_clear_overlays = lambda: _send({"event": "clear_overlays"})
             self._on_user_message = lambda t, src: _send({"event": "user_message", "text": t, "source": src})
             self._on_stop_ai = lambda: _send({"event": "stop_ai"})
+            self._on_tray_command = lambda cmd: _send({"event": "tray_command", "command": cmd})
             self._on_hwnds_changed = lambda hs: _send({"event": "hwnds", "hwnds": sorted(hs)})
             self._on_pip_visible_changed = lambda v: _send({"event": "pip_visible", "visible": bool(v)})
 
@@ -2466,6 +2493,8 @@ def _run_subprocess_main() -> None:
                     proxy._queue.put(("sync", (snap, proxy._speed)))
                 elif c == "ai_status":
                     proxy._queue.put(("ai_status", (msg.get("state", "idle"), msg.get("text", ""))))
+                elif c == "tray_status":
+                    proxy._queue.put(("tray_status", msg.get("status") or {}))
                 elif c == "pip_update":
                     b64 = msg.get("image_b64")
                     img_b = base64.b64decode(b64) if b64 else None

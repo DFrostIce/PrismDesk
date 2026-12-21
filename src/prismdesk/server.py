@@ -237,7 +237,11 @@ class PrismDeskRuntime:
             exclude_apps, include_defaults=include_default_exclude_apps
         )
         self.capture = CaptureEngine()
-        self.input_engine = Win32InputEngine(dry_run=dry_run, cursor_speed=cursor_speed)
+        self.input_engine = Win32InputEngine(
+            dry_run=dry_run,
+            cursor_speed=cursor_speed,
+            exclude_apps_provider=lambda: self._exclude_apps,
+        )
         self._browsers_lock = threading.RLock()
         self._browsers: dict[str, BackgroundBrowserCDP] = {}
         self.locks = ResourceLockManager()
@@ -269,6 +273,7 @@ class PrismDeskRuntime:
             on_clear_overlays=self._bar_clear_overlays,
             on_user_message=self._bar_user_message,
             on_stop_ai=self._bar_stop_ai,
+            on_tray_command=self._on_tray_command,
         )
         self.safety = SafetyController(
             mode=mode,
@@ -479,16 +484,26 @@ class PrismDeskRuntime:
     def start_tray(
         self, transport: str = "stdio", http_url: str | None = None, log_path: str | None = None
     ) -> bool:
-        """Show the PrismDesk tray icon (Windows). Safe to call once at startup."""
+        """Show the PrismDesk tray icon (Windows), unified inside Glass UI when available."""
         self._tray_info = {"transport": transport, "http_url": http_url, "log_path": log_path}
+        embedded_sink = None
+        if self.control_bar.enabled:
+            try:
+                self.control_bar.start()
+                if self.control_bar.is_qt_backend:
+                    embedded_sink = self.control_bar.send_tray_status
+            except Exception:
+                embedded_sink = None
         if self._tray is None:
-            self._tray = TrayController(self.tray_status, self._on_tray_command)
+            self._tray = TrayController(
+                self.tray_status,
+                self._on_tray_command,
+                embedded_sink=embedded_sink,
+            )
         return self._tray.start()
 
     def tray_status(self) -> dict[str, Any]:
         """Snapshot shown by the tray icon (no tool arguments or screen content)."""
-        from .remote_target import _startup_lnk_path
-
         snap = self.safety.snapshot()
         child_log = os.path.join(prismdesk_data_dir(), "child_worker.log")
         return {
@@ -503,7 +518,7 @@ class PrismDeskRuntime:
             "http_url": self._tray_info.get("http_url"),
             "remote_url": self.remote.url,
             "bar_enabled": bool(self.control_bar.enabled),
-            "autostart_installed": os.path.exists(_startup_lnk_path()),
+            "autostart_installed": child_autostart_installed(),
             "log_path": self._tray_info.get("log_path"),
             "logs_dir": logs_dir(),
             "data_dir": prismdesk_data_dir(),
@@ -1917,8 +1932,11 @@ class PrismDeskRuntime:
                 res = uninstall_child_autostart()
                 return [self._text({**res, **self._timing_meta(mark_action=False)})]
             if action == "launch_child_session":
-                # Only prompt when the launch can actually proceed (Child Sessions enabled on this PC).
-                if get_child_session_status(port=port).get("child_sessions_enabled"):
+                # Only prompt when the launch can actually proceed (Child Sessions enabled AND MsRdpEx ready).
+                st = get_child_session_status(port=port)
+                if st.get("child_sessions_enabled") and (
+                    st.get("child_server_reachable") or st.get("msrdpex_installed", True)
+                ):
                     denied = self._approve_child_autostart("remote_target.launch_child_session", port)
                     if denied is not None:
                         return [denied]

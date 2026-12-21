@@ -13,6 +13,7 @@ import sys
 import anyio
 from mcp.server.stdio import stdio_server
 
+from .browser_installer import install_managed_browser, uninstall_managed_browser
 from .capture import DEFAULT_IMAGE_FORMAT
 from .coords import DEFAULT_MAX_DIM
 from .doctor import format_doctor_report, run_doctor
@@ -156,11 +157,59 @@ def _run_uninstall_child_autostart(argv: list[str]) -> int:
     return 0 if res.get("ok") else 1
 
 
-def _announce_generated_token(token: str, host: str, port: int) -> None:
+def _run_install_browser(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(
+        prog="prismdesk install-browser",
+        description=(
+            "Optional fallback: download and Authenticode-verify Google's lightweight "
+            "chrome-headless-shell (~124 MB, low RAM) in case no compatible Chrome/Edge/Brave "
+            "browser is installed on this machine."
+        ),
+    )
+    p.add_argument(
+        "--full",
+        action="store_true",
+        help="Install full Chrome for Testing (~208 MB, supports visible browser windows) instead of chrome-headless-shell.",
+    )
+    p.add_argument(
+        "--channel",
+        choices=("Stable", "Beta", "Dev", "Canary"),
+        default="Stable",
+        help="Chrome for Testing release channel (default: Stable).",
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-download even if a managed browser is already installed.",
+    )
+    ns = p.parse_args(argv)
+    variant = "chrome" if ns.full else "chrome-headless-shell"
+    try:
+        res = install_managed_browser(variant=variant, channel=ns.channel, force=ns.force)
+        print(json.dumps(res, indent=2))
+        return 0
+    except Exception as exc:
+        print(f"[prismdesk] Failed to install managed browser: {exc}", file=sys.stderr)
+        return 1
+
+
+def _run_uninstall_browser(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(
+        prog="prismdesk uninstall-browser",
+        description="Remove PrismDesk's managed Chrome for Testing browser cache.",
+    )
+    p.parse_args(argv)
+    res = uninstall_managed_browser()
+    print(json.dumps(res, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def _announce_generated_token(token: str, host: str, port: int) -> str | None:
     """Show an auto-generated HTTP token without leaking it into captured logs.
 
     Interactive console: print it. Otherwise (stderr captured by another app's log), write it to
     %LOCALAPPDATA%\\PrismDesk\\http_token_<port>.txt and print only the path and a short prefix.
+    Returns the written token file path (or None if printed to interactive stderr).
     """
     url = f"http://{host}:{port}"
     try:
@@ -169,7 +218,7 @@ def _announce_generated_token(token: str, host: str, port: int) -> None:
         interactive = False
     if interactive:
         print(f"[prismdesk] Generated session Bearer token for {url}: {token}", file=sys.stderr)
-        return
+        return None
     base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
     folder = os.path.join(base, "PrismDesk")
     path = os.path.join(folder, f"http_token_{int(port)}.txt")
@@ -182,12 +231,14 @@ def _announce_generated_token(token: str, host: str, port: int) -> None:
             f"[prismdesk] Generated session Bearer token for {url} ({token[:4]}...) saved to {path}",
             file=sys.stderr,
         )
+        return path
     except OSError:
         print(
             f"[prismdesk] Generated session Bearer token for {url} ({token[:4]}...); could not save it. "
             "Pass --auth-token-file or set PRISMDESK_AUTH_TOKEN to choose your own.",
             file=sys.stderr,
         )
+        return None
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -358,6 +409,10 @@ def main(argv: list[str] | None = None) -> int:
         return _run_install_child_autostart(raw_argv[1:])
     if raw_argv and raw_argv[0] == "uninstall-child-autostart":
         return _run_uninstall_child_autostart(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "install-browser":
+        return _run_install_browser(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "uninstall-browser":
+        return _run_uninstall_browser(raw_argv[1:])
 
     args = _build_parser().parse_args(raw_argv)
 
@@ -382,6 +437,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         args.auth_token = file_token
     auth_token = (args.auth_token or os.environ.get("PRISMDESK_AUTH_TOKEN", "")).strip() or None
+    generated_token_path: str | None = None
     if args.http:
         if not is_loopback and not auth_token:
             print(
@@ -392,7 +448,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if not auth_token:
             auth_token = secrets.token_urlsafe(32)
-            _announce_generated_token(auth_token, args.host, args.port)
+            generated_token_path = _announce_generated_token(auth_token, args.host, args.port)
 
     raw_capture_visible = (
         args.capture_visible
@@ -472,6 +528,12 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         rt.close()
+        if generated_token_path:
+            try:
+                if os.path.isfile(generated_token_path):
+                    os.remove(generated_token_path)
+            except OSError:
+                pass
     return 0
 
 

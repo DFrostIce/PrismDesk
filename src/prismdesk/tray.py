@@ -152,25 +152,41 @@ def setup_file_logging(level: int = logging.INFO, keep_days: int = 7) -> str | N
 
 
 class TrayController:
-    """Spawns the tray UI process, pushes status, and dispatches its commands."""
+    """Manages the PrismDesk system tray icon (embedded inside glass_ui when available, else standalone).
+
+    When ``embedded_sink`` is supplied and returns ``True``, status snapshots are pushed directly
+    into the already-running ``glass_ui`` PySide6 process (0 MB extra RAM). Otherwise (e.g.
+    ``--no-bar`` or Tkinter fallback), it spawns ``python -m prismdesk.tray_ui`` standalone.
+    """
 
     def __init__(
         self,
         status_provider: Callable[[], dict[str, Any]],
         on_command: Callable[[str], None],
         interval_s: float = 1.0,
+        embedded_sink: Callable[[dict[str, Any]], bool] | None = None,
     ) -> None:
         self._status_provider = status_provider
         self._on_command = on_command
         self._interval_s = max(0.25, float(interval_s))
+        self._embedded_sink = embedded_sink
+        self._embedded_active = False
         self._proc: subprocess.Popen[str] | None = None
+        self._reader_thread: threading.Thread | None = None
+        self._pusher_thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
 
     @property
     def running(self) -> bool:
+        if self._embedded_active and not self._stop.is_set():
+            return True
         proc = self._proc
         return proc is not None and proc.poll() is None
+
+    @property
+    def embedded(self) -> bool:
+        return self._embedded_active
 
     def start(self) -> bool:
         if sys.platform != "win32":
@@ -178,6 +194,25 @@ class TrayController:
         with self._lock:
             if self.running:
                 return True
+            self._stop.clear()
+            if self._embedded_sink is not None:
+                try:
+                    initial = self._status_provider()
+                except Exception as exc:
+                    initial = {"error": f"status unavailable: {exc}"}
+                try:
+                    if self._embedded_sink(initial):
+                        self._embedded_active = True
+                        self._pusher_thread = threading.Thread(
+                            target=self._pusher_embedded,
+                            args=(json.dumps(initial, default=str, sort_keys=True),),
+                            name="prismdesk-tray-embedded-status",
+                            daemon=True,
+                        )
+                        self._pusher_thread.start()
+                        return True
+                except Exception as exc:
+                    log.warning("Embedded tray sink failed, falling back to standalone tray: %s", exc)
             try:
                 self._proc = subprocess.Popen(
                     [sys.executable, "-u", "-m", "prismdesk.tray_ui"],
@@ -193,17 +228,27 @@ class TrayController:
                 log.warning("Could not start tray icon: %s", exc)
                 self._proc = None
                 return False
-            self._stop.clear()
             proc = self._proc
-        threading.Thread(target=self._reader, args=(proc,), name="prismdesk-tray-cmd", daemon=True).start()
-        threading.Thread(target=self._pusher, args=(proc,), name="prismdesk-tray-status", daemon=True).start()
+            self._reader_thread = threading.Thread(
+                target=self._reader, args=(proc,), name="prismdesk-tray-cmd", daemon=True
+            )
+            self._pusher_thread = threading.Thread(
+                target=self._pusher, args=(proc,), name="prismdesk-tray-status", daemon=True
+            )
+            self._reader_thread.start()
+            self._pusher_thread.start()
         return True
 
     def stop(self) -> None:
         self._stop.set()
         with self._lock:
+            self._embedded_active = False
             proc, self._proc = self._proc, None
+            reader, self._reader_thread = self._reader_thread, None
+            pusher, self._pusher_thread = self._pusher_thread, None
         if proc is None:
+            if pusher is not None and pusher.is_alive():
+                pusher.join(timeout=1.0)
             return
         try:
             if proc.stdin:
@@ -215,8 +260,47 @@ class TrayController:
         except Exception:
             try:
                 proc.terminate()
+                proc.wait(timeout=1.0)
             except Exception:
-                pass
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=1.0)
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except Exception:
+            pass
+
+    def _pusher_embedded(self, initial_json: str) -> None:
+        last = initial_json
+        last_sent = time.monotonic()
+        while not self._stop.is_set() and self._embedded_active:
+            self._stop.wait(self._interval_s)
+            if self._stop.is_set() or not self._embedded_active:
+                return
+            try:
+                status = self._status_provider()
+                line = json.dumps(status, default=str, sort_keys=True)
+            except Exception as exc:
+                status = {"error": f"status unavailable: {exc}"}
+                line = json.dumps(status, sort_keys=True)
+            now = time.monotonic()
+            if line != last or now - last_sent > 10.0:
+                sink = self._embedded_sink
+                if sink is None:
+                    self._embedded_active = False
+                    return
+                try:
+                    if not sink(status):
+                        self._embedded_active = False
+                        return
+                except Exception:
+                    self._embedded_active = False
+                    return
+                last, last_sent = line, now
 
     def _pusher(self, proc: subprocess.Popen[str]) -> None:
         last = ""

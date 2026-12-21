@@ -14,6 +14,7 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import os
+import secrets
 import sys
 from typing import Any
 
@@ -104,8 +105,16 @@ def write_child_session_config(path: str, port: int, auth_token: str) -> dict[st
         payload["auth_token_dpapi"] = protect_text(auth_token)
     else:
         payload["auth_token"] = auth_token
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
-    os.replace(tmp, path)
+    tmp = f"{path}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
     return {"port": int(port), "auth_token": auth_token, "encrypted": "auth_token_dpapi" in payload}
