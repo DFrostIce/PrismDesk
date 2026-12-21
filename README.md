@@ -131,7 +131,8 @@ Pass `"args": ["--show-bar"]` to show the Floating Command Bar immediately on st
 .\.venv\Scripts\prismdesk --http --host 127.0.0.1 --port 8765 --show-bar
 ```
 
-- When `--auth-token` / `PRISMDESK_AUTH_TOKEN` is omitted on loopback, PrismDesk generates a random per-session Bearer token and prints it to `stderr`.
+- When `--auth-token` / `PRISMDESK_AUTH_TOKEN` is omitted on loopback, PrismDesk generates a random per-session Bearer token. In an interactive console it prints it to `stderr`; when `stderr` is captured by another app, it saves it to `%LOCALAPPDATA%\PrismDesk\http_token_<port>.txt` and logs only the path and a short prefix.
+- Prefer `--auth-token-file <path>` (or `PRISMDESK_AUTH_TOKEN`) over `--auth-token`, because command-line arguments are visible to other local processes.
 - Non-loopback bindings (e.g., `--host 0.0.0.0`) **require** an explicit `--auth-token` / `PRISMDESK_AUTH_TOKEN`.
 - Pass `Authorization: Bearer <token>` on all HTTP endpoints:
   - MCP endpoint: `http://127.0.0.1:8765/mcp`
@@ -161,10 +162,12 @@ Pass `"args": ["--show-bar"]` to show the Floating Command Bar immediately on st
 | `--host` | `127.0.0.1` | Bind address for `--http` (non-loopback requires `--auth-token`) |
 | `--port` | `8765` | Port for `--http` |
 | `--auth-token` | auto | Bearer token for `--http` (env: `PRISMDESK_AUTH_TOKEN`) |
+| `--auth-token-file` | — | Read the `--http` Bearer token from a file instead of the command line |
 | `--hands-free` | `false` | Start in unattended Hands-Free mode (Double-`Esc` still stops) |
 | `--guide` | `false` | Start in read-only Guide mode (AI can see & draw `overlay_draw` guides; all input/launch actions blocked) |
 | `--exclude-app` | password managers | Process name(s) to mask/redact from captures (repeatable or comma-separated, e.g. `--exclude-app signal.exe`; env: `PRISMDESK_EXCLUDE_APPS`; also configurable live via `set_control_mode(exclude_apps=...)`) |
 | `--no-default-exclude-apps` | `false` | Disable the built-in password manager capture redaction list |
+| `--allow-private-clipboard` | `false` | Let the AI read clipboard content marked private by the copying app or copied from an excluded app (withheld by default) |
 | `--cursor-speed` | `balanced` | Cursor pacing: `fast`, `balanced` (5200 pts/s), or `deliberate` (2600 pts/s) |
 | `--show-bar` | `false` | Show the Floating Command Bar on startup |
 | `--no-bar` | `false` | Disable the Floating Command Bar & confirmation popups (pure headless) |

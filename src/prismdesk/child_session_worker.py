@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
-import json
 import os
 import secrets
 import socket
@@ -66,24 +65,27 @@ def _data_dir() -> str:
 
 
 def _read_child_config() -> tuple[int, str]:
+    from .secret_store import read_child_session_config, write_child_session_config
+
     cfg_path = os.path.join(_data_dir(), "child_session.json")
     port = DEFAULT_CHILD_PORT
     token = ""
+    needs_write = False
     try:
-        if os.path.exists(cfg_path):
-            with open(cfg_path, encoding="utf-8") as f:
-                data = json.load(f)
-            p = int(data.get("port", DEFAULT_CHILD_PORT))
-            if 1024 <= p <= 65535:
-                port = p
-            token = str(data.get("auth_token") or "").strip()
+        info = read_child_session_config(cfg_path)
+        p = info["port"]
+        if p is not None and 1024 <= p <= 65535:
+            port = p
+        token = info["auth_token"] or ""
+        needs_write = bool(info["needs_upgrade"])
     except Exception:
         pass
     if not token:
         token = secrets.token_urlsafe(32)
+        needs_write = True
+    if needs_write:
         try:
-            with open(cfg_path, "w", encoding="utf-8") as f:
-                json.dump({"port": port, "auth_token": token}, f, indent=2)
+            write_child_session_config(cfg_path, port, token)
         except Exception:
             pass
     return port, token

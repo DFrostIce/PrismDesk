@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import math
+import ntpath
 import os
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from typing import Any, Literal
 from . import ensure_dpi_aware
 from .coords import CoordSpace, canonical_to_physical, physical_to_sendinput_abs
 from .safety import INPUT_MAGIC_EXTRA_INFO, SafetyController
-from .windows_wm import clipboard_get, clipboard_set, get_cursor_pos
+from .windows_wm import clipboard_get_guarded, clipboard_set, get_cursor_pos
 
 CursorSpeedPreset = Literal["fast", "balanced", "deliberate"]
 
@@ -520,7 +521,11 @@ class Win32InputEngine:
         prev_clip: str | None = None
         if not self.dry_run and sys.platform == "win32":
             try:
-                prev_clip = clipboard_get()
+                # Never re-write private clipboard content (e.g. a password copied from a password
+                # manager): restoring it would drop its privacy markers, putting it into Clipboard
+                # History and defeating the manager's auto-clear.
+                saved = clipboard_get_guarded(None)
+                prev_clip = None if saved["withheld"] else saved["text"]
             except Exception:
                 prev_clip = None
             clipboard_set(text)
@@ -1142,25 +1147,56 @@ def _summarize_batch(actions: list[dict[str, Any]]) -> str:
 
 
 _SAFE_URI_SCHEMES = ("http://", "https://", "ms-settings:", "mailto:")
-_BLOCKED_SCRIPT_EXTS = (".hta", ".vbs", ".vbe", ".jse", ".wsf", ".wsh", ".scr", ".pif")
-_SENSITIVE_SHELL_NAMES = {
-    "cmd", "cmd.exe",
-    "powershell", "powershell.exe",
-    "pwsh", "pwsh.exe",
-    "wscript", "wscript.exe",
-    "cscript", "cscript.exe",
-    "mshta", "mshta.exe",
-    "reg", "reg.exe",
-    "regedit", "regedit.exe",
-    "wt", "wt.exe",
+# Windows Script Host / HTML Application types run code directly when opened.
+_BLOCKED_SCRIPT_EXTS = (".hta", ".js", ".jse", ".vbs", ".vbe", ".wsf", ".wsh", ".scr", ".pif")
+
+# Programs that run arbitrary commands/code, change system configuration, install software,
+# or download files ("living off the land" binaries). Supervised mode asks before launching them.
+_SENSITIVE_PROGRAMS = {
+    # Shells, terminals and script hosts
+    "cmd", "powershell", "pwsh", "powershell_ise", "wt", "conhost",
+    "wscript", "cscript", "mshta",
+    "bash", "sh", "wsl", "wslhost",
+    # Script / code interpreters
+    "python", "pythonw", "py", "pyw", "node", "deno", "bun", "perl", "ruby", "php", "java", "javaw",
+    # Code execution via signed Windows binaries
+    "rundll32", "regsvr32", "msiexec", "installutil", "msbuild", "regasm", "regsvcs",
+    "cmstp", "odbcconf", "forfiles", "pcalua", "msxsl", "runas", "psexec", "psexec64",
+    # Registry, services, scheduled tasks and system configuration
+    "reg", "regedit", "regedt32", "sc", "schtasks", "at", "wmic", "net", "net1", "netsh",
+    "bcdedit", "vssadmin", "wevtutil", "takeown", "icacls", "cacls", "fsutil", "diskpart",
+    "mmc", "gpedit",
+    # Downloaders
+    "certutil", "bitsadmin", "curl", "wget",
 }
+_SENSITIVE_EXTS = (
+    ".bat", ".cmd", ".ps1", ".psm1", ".psd1",  # scripts
+    ".msi", ".msp", ".appx", ".msix", ".appinstaller",  # installers
+    ".reg",  # registry imports
+    ".lnk", ".url", ".appref-ms",  # shortcuts can point at anything, including the programs above
+    ".msc", ".cpl",  # management consoles / Control Panel items
+    ".jar", ".py", ".pyw",
+)
 
 
-def is_sensitive_launch_target(target: str) -> bool:
-    """Return True if target invokes a command shell or system registry utility."""
-    cleaned = target.strip().strip('"').strip("'")
-    base = os.path.basename(cleaned).lower()
-    return base in _SENSITIVE_SHELL_NAMES or base.endswith((".bat", ".cmd", ".ps1"))
+def _launch_token_is_sensitive(token: str) -> bool:
+    cleaned = str(token or "").strip().strip('"').strip("'")
+    if not cleaned:
+        return False
+    base = ntpath.basename(cleaned).lower()  # Windows paths; also splits '/'
+    stem = base[:-4] if base.endswith(".exe") else base
+    return stem in _SENSITIVE_PROGRAMS or base.endswith(_SENSITIVE_EXTS)
+
+
+def is_sensitive_launch_target(target: str, args: list[str] | None = None) -> bool:
+    """Return True if launching ``target`` (with ``args``) can run commands, change system
+    configuration, install software, or download files.
+
+    Arguments are checked too, so ``explorer.exe evil.bat`` or ``conhost.exe cmd`` still prompt.
+    """
+    if _launch_token_is_sensitive(target):
+        return True
+    return any(_launch_token_is_sensitive(a) for a in (args or []))
 
 
 def launch_application(target: str, args: list[str] | None = None) -> dict[str, Any]:

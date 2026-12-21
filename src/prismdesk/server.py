@@ -78,6 +78,7 @@ from .uia import find_ui_elements, inspect_ui as uia_inspect_ui
 from .windows_wm import (
     clipboard_clear,
     clipboard_get,
+    clipboard_get_guarded,
     clipboard_set,
     focus_window as wm_focus_window,
     get_cursor_info,
@@ -220,8 +221,10 @@ class PrismDeskRuntime:
         exclude_apps: str | list[str] | set[str] | None = None,
         include_default_exclude_apps: bool = True,
         max_batch_actions: int | None = None,
+        allow_private_clipboard: bool = False,
     ) -> None:
         ensure_dpi_aware()
+        self.allow_private_clipboard = bool(allow_private_clipboard)
         self.default_max_dim = default_max_dim
         self.default_format: ImageFormat = default_format
         self.max_batch_actions: int = parse_max_batch_actions(max_batch_actions)
@@ -944,7 +947,28 @@ class PrismDeskRuntime:
             return [self._paused_error_text(f"clipboard.{action}", reason)]
         try:
             if action == "get":
-                content = clipboard_get()
+                if self.allow_private_clipboard:
+                    guarded = {"text": clipboard_get(), "withheld": False, "reason": None}
+                else:
+                    guarded = clipboard_get_guarded(self._exclude_apps)
+                if guarded["withheld"]:
+                    return [
+                        self._text(
+                            {
+                                "ok": False,
+                                "action": "get",
+                                "withheld": True,
+                                "reason": "clipboard_private",
+                                "detail": guarded["reason"],
+                                "message": (
+                                    "The clipboard holds content the copying app marked private (or that came "
+                                    "from an excluded app such as a password manager), so it was not shared."
+                                ),
+                                **self._timing_meta(mark_action=False),
+                            }
+                        )
+                    ]
+                content = guarded["text"]
                 return [
                     self._text(
                         {
@@ -2517,11 +2541,23 @@ class PrismDeskRuntime:
                     }
                 )
             ]
-        if (
-            self.safety.mode == "supervised"
-            and is_sensitive_launch_target(target)
-            and self.control_bar.enabled
-        ):
+        if self.safety.mode == "supervised" and is_sensitive_launch_target(target, args):
+            if not self.control_bar.enabled:
+                return [
+                    self._text(
+                        {
+                            "ok": False,
+                            "approved": False,
+                            "target": target,
+                            "reason": "approval_ui_unavailable",
+                            "message": (
+                                "Launching this program needs user approval in supervised mode, but no approval "
+                                "UI is available (--no-bar). Ask the user to launch it, or to switch to hands_free."
+                            ),
+                            **self._timing_meta(mark_action=False),
+                        }
+                    )
+                ]
             conf = self.control_bar.request_confirmation(
                 title="Launch Sensitive Command",
                 description=f"Allow PrismDesk to launch: {target} {' '.join(args or [])}".strip(),

@@ -111,6 +111,40 @@ def _run_setup_msrdpex(argv: list[str]) -> int:
         return 1
 
 
+def _announce_generated_token(token: str, host: str, port: int) -> None:
+    """Show an auto-generated HTTP token without leaking it into captured logs.
+
+    Interactive console: print it. Otherwise (stderr captured by another app's log), write it to
+    %LOCALAPPDATA%\\PrismDesk\\http_token_<port>.txt and print only the path and a short prefix.
+    """
+    url = f"http://{host}:{port}"
+    try:
+        interactive = sys.stderr.isatty()
+    except Exception:
+        interactive = False
+    if interactive:
+        print(f"[prismdesk] Generated session Bearer token for {url}: {token}", file=sys.stderr)
+        return
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    folder = os.path.join(base, "PrismDesk")
+    path = os.path.join(folder, f"http_token_{int(port)}.txt")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(token + "\n")
+        print(
+            f"[prismdesk] Generated session Bearer token for {url} ({token[:4]}...) saved to {path}",
+            file=sys.stderr,
+        )
+    except OSError:
+        print(
+            f"[prismdesk] Generated session Bearer token for {url} ({token[:4]}...); could not save it. "
+            "Pass --auth-token-file or set PRISMDESK_AUTH_TOKEN to choose your own.",
+            file=sys.stderr,
+        )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="prismdesk",
@@ -143,6 +177,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Bearer token for --http mode (or set PRISMDESK_AUTH_TOKEN; auto-generated on loopback if omitted).",
     )
     p.add_argument(
+        "--auth-token-file",
+        default=None,
+        help=(
+            "Read the --http Bearer token from this file instead of the command line "
+            "(command-line arguments are visible to other local processes)."
+        ),
+    )
+    p.add_argument(
         "--hands-free",
         action="store_true",
         help="Start in unattended Hands-Free autonomous mode (enables display keep-awake, auto-approves confirmations; double-Esc still stops).",
@@ -166,6 +208,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--no-default-exclude-apps",
         action="store_true",
         help="Disable the built-in password manager capture redaction list (1Password, Bitwarden, KeePass, etc.).",
+    )
+    p.add_argument(
+        "--allow-private-clipboard",
+        action="store_true",
+        help=(
+            "Let the AI read clipboard content that the copying app marked private or that came from an "
+            "excluded app (e.g. a password manager). Off by default."
+        ),
     )
     p.add_argument(
         "--cursor-speed",
@@ -260,6 +310,17 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     is_loopback = args.host in ("127.0.0.1", "localhost", "::1")
+    if args.auth_token_file:
+        try:
+            with open(args.auth_token_file, encoding="utf-8") as f:
+                file_token = f.read().strip()
+        except OSError as exc:
+            print(f"[prismdesk] ERROR: Cannot read --auth-token-file: {exc}", file=sys.stderr)
+            return 2
+        if not file_token:
+            print("[prismdesk] ERROR: --auth-token-file is empty.", file=sys.stderr)
+            return 2
+        args.auth_token = file_token
     auth_token = (args.auth_token or os.environ.get("PRISMDESK_AUTH_TOKEN", "")).strip() or None
     if args.http:
         if not is_loopback and not auth_token:
@@ -271,10 +332,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if not auth_token:
             auth_token = secrets.token_urlsafe(32)
-            print(
-                f"[prismdesk] Generated session Bearer token for http://{args.host}:{args.port}: {auth_token}",
-                file=sys.stderr,
-            )
+            _announce_generated_token(auth_token, args.host, args.port)
 
     raw_capture_visible = (
         args.capture_visible
@@ -320,6 +378,7 @@ def main(argv: list[str] | None = None) -> int:
         exclude_apps=raw_exclude_apps if raw_exclude_apps else None,
         include_default_exclude_apps=not args.no_default_exclude_apps,
         max_batch_actions=max_batch_actions,
+        allow_private_clipboard=args.allow_private_clipboard,
     )
     mcp, _ = create_server(runtime=rt, host=args.host, port=args.port)
 
