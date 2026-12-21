@@ -141,6 +141,19 @@ Pass `"args": ["--show-bar"]` to show the Floating Command Bar immediately on st
 
 ---
 
+## System Tray Icon & Activity Log
+
+While PrismDesk runs, a prism icon sits in the Windows notification area so a background server is never invisible:
+
+- **Color** shows the mode at a glance: blue = Supervised, amber = Hands-Free, violet = Guide, red with a pause symbol = paused.
+- **Hover** for mode, state (Idle/Working/Paused), transport (stdio or HTTP address), and the last tool call.
+- **Click** (left or right) for details, recent activity, and actions: *Open live activity log* (a console that follows the log), *Open Child Session worker log*, *Open logs folder*, *Show/hide Command Bar*, *Pause AI control*, and *Switch to Guide mode*. Double-click opens the live log.
+- The tray can only pause or reduce permissions; it never resumes control or enables Hands-Free, so an agent clicking it cannot escalate itself.
+
+Each PrismDesk process writes an activity log to `%LOCALAPPDATA%\PrismDesk\logs\prismdesk-<pid>.log` (tool name, outcome, and duration per call; never arguments, typed text, or screen content; 1 MB per file, kept 7 days). Use `--no-tray` and `--no-log-file` to turn these off. The Child Session worker runs without a tray icon.
+
+---
+
 ## Global Hotkeys
 
 | Hotkey | Action |
@@ -175,6 +188,8 @@ Pass `"args": ["--show-bar"]` to show the Floating Command Bar immediately on st
 | `--max-batch-actions` | `4000` | Max actions allowed per batched tool call across `act`, `bg_action`, and `browser_act` (1..100000; env: `PRISMDESK_MAX_BATCH_ACTIONS`) |
 | `--max-dim` | `1920` | Default canonical max dimension in px (`0` = unscaled; env: `PRISMDESK_MAX_DIM`) |
 | `--default-format` | `jpeg` | Default screenshot format: `jpeg`, `webp`, `png` (env: `PRISMDESK_DEFAULT_FORMAT`) |
+| `--no-tray` | `false` | Do not show the system tray icon |
+| `--no-log-file` | `false` | Do not write the activity log under `%LOCALAPPDATA%\PrismDesk\logs` |
 | `--dry-run` | `false` | Do not inject OS input events (for testing) |
 | `--log-level` | `WARNING` | Stderr logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 

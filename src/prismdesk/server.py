@@ -18,7 +18,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ImageContent, TextContent
 from pydantic import Field
 
-from . import ensure_dpi_aware
+from . import __version__, ensure_dpi_aware
 from .background_win import (
     BgActionKind,
     background_window_action,
@@ -60,6 +60,7 @@ from .input_engine import (
 )
 from .overlay import ScreenOverlay, parse_capture_visible, pick_agent_color
 from .safety import ControlMode, SafetyController, SafetySnapshot
+from .tray import ActivityLog, TrayController, data_dir as prismdesk_data_dir, install_activity_logging, logs_dir
 from .schemas import (
     Action,
     Button,
@@ -235,6 +236,10 @@ class PrismDeskRuntime:
         self.locks = ResourceLockManager()
         self.ledger = TaskLedger()
         self.remote = RemoteTargetClient()
+        self.activity = ActivityLog()
+        self._tray: TrayController | None = None
+        self._tray_info: dict[str, Any] = {"transport": "stdio", "http_url": None, "log_path": None}
+        self._started_at = time.time()
         self._capture_visible: dict[str, bool] = parse_capture_visible(
             capture_visible,
             include_overlay_in_capture=not exclude_overlay_from_capture,
@@ -462,7 +467,57 @@ class PrismDeskRuntime:
         if self._enable_hooks:
             self.safety.start()
 
+    # ---- System tray icon ----
+
+    def start_tray(
+        self, transport: str = "stdio", http_url: str | None = None, log_path: str | None = None
+    ) -> bool:
+        """Show the PrismDesk tray icon (Windows). Safe to call once at startup."""
+        self._tray_info = {"transport": transport, "http_url": http_url, "log_path": log_path}
+        if self._tray is None:
+            self._tray = TrayController(self.tray_status, self._on_tray_command)
+        return self._tray.start()
+
+    def tray_status(self) -> dict[str, Any]:
+        """Snapshot shown by the tray icon (no tool arguments or screen content)."""
+        from .remote_target import _startup_lnk_path
+
+        snap = self.safety.snapshot()
+        child_log = os.path.join(prismdesk_data_dir(), "child_worker.log")
+        return {
+            "version": __version__,
+            "pid": os.getpid(),
+            "uptime_s": round(time.time() - self._started_at),
+            "mode": snap.mode,
+            "paused": snap.paused,
+            "pause_reason": snap.pause_reason,
+            "active_batch": snap.active_batch,
+            "transport": self._tray_info.get("transport"),
+            "http_url": self._tray_info.get("http_url"),
+            "remote_url": self.remote.url,
+            "bar_enabled": bool(self.control_bar.enabled),
+            "autostart_installed": os.path.exists(_startup_lnk_path()),
+            "log_path": self._tray_info.get("log_path"),
+            "logs_dir": logs_dir(),
+            "data_dir": prismdesk_data_dir(),
+            "child_log_path": child_log,
+            "child_log_exists": os.path.isfile(child_log),
+            "activity": self.activity.snapshot(),
+        }
+
+    def _on_tray_command(self, cmd: str) -> None:
+        """Handle tray menu commands. De-escalation and UI toggles only (never resume/hands-free)."""
+        if cmd == "pause":
+            self.safety.trigger_interrupt("user_tray_pause", pause=True)
+        elif cmd == "guide":
+            self.safety.set_mode("guide")
+        elif cmd == "toggle_bar" and self.control_bar.enabled:
+            self.start()
+            self.control_bar.toggle_bar()
+
     def close(self) -> None:
+        if self._tray is not None:
+            self._tray.stop()
         stream_task = self._active_frame_stream
         self._active_frame_stream = None
         if stream_task is not None and not stream_task.done():
@@ -4044,4 +4099,5 @@ def create_server(
             rt._remote_target_sync, action, remote_url, tool_name, arguments, port, memory_mb, auth_token
         )
 
+    install_activity_logging(mcp, rt.activity)
     return mcp, rt

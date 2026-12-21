@@ -18,6 +18,7 @@ from .coords import DEFAULT_MAX_DIM
 from .doctor import format_doctor_report, run_doctor
 from .overlay import CAPTURE_VISIBLE_DEFAULT, parse_capture_visible
 from .remote_target import MSRDPEX_PINNED_VERSION, download_msrdpex
+from .tray import setup_file_logging
 from .server import (
     DEFAULT_MAX_BATCH_ACTIONS,
     PrismDeskRuntime,
@@ -230,6 +231,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Shorthand for --capture-visible all (shows all overlays, bar, and PiP in screenshots & recordings).",
     )
     p.add_argument(
+        "--no-tray",
+        action="store_true",
+        help="Do not show the PrismDesk system tray icon (status, live activity log, pause).",
+    )
+    p.add_argument(
+        "--no-log-file",
+        action="store_true",
+        help=r"Do not write the activity log to %%LOCALAPPDATA%%\PrismDesk\logs (kept 7 days, 1 MB per file).",
+    )
+    p.add_argument(
         "--dry-run",
         action="store_true",
         help="Do not inject OS input events (useful for testing).",
@@ -258,6 +269,7 @@ def main(argv: list[str] | None = None) -> int:
         level=getattr(logging, args.log_level),
         format="[prismdesk] %(levelname)s %(name)s: %(message)s",
     )
+    log_path = None if args.no_log_file else setup_file_logging()
 
     is_loopback = args.host in ("127.0.0.1", "localhost", "::1")
     auth_token = (args.auth_token or os.environ.get("PRISMDESK_AUTH_TOKEN", "")).strip() or None
@@ -322,6 +334,12 @@ def main(argv: list[str] | None = None) -> int:
         max_batch_actions=max_batch_actions,
     )
     mcp, _ = create_server(runtime=rt, host=args.host, port=args.port)
+    if not args.no_tray:
+        rt.start_tray(
+            transport="http" if args.http else "stdio",
+            http_url=f"http://{args.host}:{args.port}" if args.http else None,
+            log_path=log_path,
+        )
 
     try:
         if args.http:

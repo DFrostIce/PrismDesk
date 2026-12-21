@@ -141,6 +141,7 @@ def main(force: bool = False) -> int:
                 "--hands-free",
                 "--no-bar",
                 "--no-hooks",
+                "--no-tray",
             ]
         )
     except Exception as exc:
