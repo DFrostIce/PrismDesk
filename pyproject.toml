@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "prismdesk"
-version = "0.4.1"
+version = "0.4.2"
 description = "Universal Windows Computer-Use MCP server with multi-backend zero-interference routing, Set-of-Mark visual grounding, 60 Hz DXGI capture, Luminous Aurora HUD/PiP, and hardware-aware human-takeover safety."
 readme = "README.md"
 requires-python = ">=3.10"

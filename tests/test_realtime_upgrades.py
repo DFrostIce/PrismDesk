@@ -263,3 +263,46 @@ def test_desktop_act_compound_steps_dry_run():
         assert data["completed_steps"] == 4
     finally:
         rt.close()
+
+
+def test_capture_engine_uses_on_demand_grab_without_background_threads(monkeypatch):
+    """Ensure CaptureEngine never starts a permanent 60 Hz dxcam thread and reuses cached DXGI frames."""
+    import numpy as np
+    from prismdesk.capture import CaptureEngine
+    from prismdesk.coords import MonitorInfo
+
+    mon = MonitorInfo(index=0, name="DISPLAY1", is_primary=True, left=0, top=0, width=160, height=90)
+    frame_a = np.full((90, 160, 4), 42, dtype=np.uint8)
+    grab_returns = [frame_a, None]
+    started = []
+
+    class FakeCam:
+        is_capturing = False
+
+        def start(self, *a, **kw):
+            started.append(True)
+            raise AssertionError("CaptureEngine must not start permanent background dxcam capture threads")
+
+        def grab(self):
+            return grab_returns.pop(0) if grab_returns else None
+
+        def release(self):
+            pass
+
+    class FakeDxcam:
+        @staticmethod
+        def create(**kw):
+            return FakeCam()
+
+    cap = CaptureEngine()
+    monkeypatch.setattr(cap, "_resolve_dxcam_target", lambda m: (0, 0))
+    cap._dxcam_mod = FakeDxcam()
+    try:
+        arr1, be1 = cap._grab_region_bgra(0, 0, 160, 90, monitors=[mon], monitor_index=0)
+        assert be1 == "dxgi" and int(arr1[0, 0, 0]) == 42
+        # Unchanged screen (grab() -> None) reuses cached frame at ~0 ms cost
+        arr2, be2 = cap._grab_region_bgra(0, 0, 160, 90, monitors=[mon], monitor_index=0)
+        assert be2 == "dxgi" and int(arr2[0, 0, 0]) == 42
+        assert started == []
+    finally:
+        cap.close()

@@ -339,6 +339,7 @@ class CaptureEngine:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._dxcam_cameras: dict[tuple[int, int], object] = {}
+        self._dxcam_last_frames: dict[tuple[int, int], np.ndarray] = {}
         self._dxcam_device_map: dict[str, tuple[int, int]] | None = None
         self._dxcam_failed_until: float = 0.0
         self._dxcam_mod = None
@@ -364,7 +365,20 @@ class CaptureEngine:
             return None
         try:
             if self._dxcam_mod is None:
+                # Prevent dxcam's Cython/OpenMP kernels (VCOMP140.DLL) from spawning N-1
+                # busy-spinning worker threads that burn ~90%+ CPU on multi-core Windows CPUs.
+                os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+                os.environ.setdefault("OMP_NUM_THREADS", "1")
+                os.environ.setdefault("DXCAM_NUMPY_PARALLEL_THRESHOLD", "1000000000")
                 import dxcam
+
+                try:
+                    from dxcam.processor import _numpy_kernels  # type: ignore[attr-defined]
+
+                    if hasattr(_numpy_kernels, "set_parallel_pixels_threshold"):
+                        _numpy_kernels.set_parallel_pixels_threshold(10**9)
+                except Exception:
+                    pass
 
                 self._dxcam_mod = dxcam
             if self._dxcam_device_map is None:
@@ -409,10 +423,9 @@ class CaptureEngine:
                 )
             if cam is None:
                 return None
-            # Video mode keeps the last frame hot in memory even when the desktop is static.
-            # Redirect dxcam's internal print() calls to stderr so MCP stdio stdout stays 100% pure JSON-RPC.
-            with contextlib.redirect_stdout(sys.stderr):
-                cam.start(target_fps=60, video_mode=True)
+            # Keep DXGI OutputDuplication warm for on-demand cam.grab() (~2 ms new frame,
+            # ~0.1 ms unchanged) without spawning a permanent 60 FPS background capture thread
+            # that would otherwise burn continuous CPU and GPU while idle.
             self._dxcam_cameras[target] = cam
             return cam
         except Exception:
@@ -424,7 +437,11 @@ class CaptureEngine:
             for cam in self._dxcam_cameras.values():
                 try:
                     with contextlib.redirect_stdout(sys.stderr):
-                        cam.stop()
+                        if getattr(cam, "is_capturing", False):
+                            cam.stop()
+                        release = getattr(cam, "release", None)
+                        if callable(release):
+                            release()
                 except Exception:
                     pass
                 try:
@@ -432,6 +449,7 @@ class CaptureEngine:
                 except Exception:
                     pass
             self._dxcam_cameras.clear()
+            self._dxcam_last_frames.clear()
             for sct in self._mss_instances:
                 try:
                     sct.close()  # type: ignore[attr-defined]
@@ -468,24 +486,49 @@ class CaptureEngine:
             and left + width <= mon.right
             and top + height <= mon.bottom
         ):
+            frame = None
             with self._lock:
-                cam = self._get_dxcam_camera(mon)
-            if cam is not None:
-                try:
-                    frame = cam.get_latest_frame()  # type: ignore[attr-defined]
-                    if frame is not None and frame.shape[1] == mon.width and frame.shape[0] == mon.height:
-                        rx1 = left - mon.left
-                        ry1 = top - mon.top
-                        rx2 = rx1 + width
-                        ry2 = ry1 + height
-                        sub = (
-                            frame
-                            if (rx1 == 0 and ry1 == 0 and width == mon.width and height == mon.height)
-                            else frame[ry1:ry2, rx1:rx2]
-                        )
-                        return sub, "dxgi"
-                except Exception:
-                    pass
+                target = self._resolve_dxcam_target(mon)
+                cam = self._get_dxcam_camera(mon) if target is not None else None
+                if cam is not None and target is not None:
+                    try:
+                        with contextlib.redirect_stdout(sys.stderr):
+                            grabbed = cam.grab()  # type: ignore[attr-defined]
+                        if grabbed is not None:
+                            if grabbed.shape[1] == mon.width and grabbed.shape[0] == mon.height:
+                                cached = grabbed.copy()
+                                self._dxcam_last_frames[target] = cached
+                                frame = cached
+                            else:
+                                self._dxcam_last_frames.pop(target, None)
+                        else:
+                            # Screen unchanged since last DXGI grab: reuse cached frame at ~0 ms cost.
+                            prev = self._dxcam_last_frames.get(target)
+                            if prev is not None and prev.shape[1] == mon.width and prev.shape[0] == mon.height:
+                                frame = prev
+                    except Exception:
+                        # OutputDuplication lost (sleep, UAC, resolution change): reset and fall back to GDI.
+                        old = self._dxcam_cameras.pop(target, None)
+                        self._dxcam_last_frames.pop(target, None)
+                        if old is not None:
+                            try:
+                                rel = getattr(old, "release", None)
+                                if callable(rel):
+                                    rel()
+                            except Exception:
+                                pass
+                        self._dxcam_failed_until = time.monotonic() + 2.0
+            if frame is not None:
+                rx1 = left - mon.left
+                ry1 = top - mon.top
+                rx2 = rx1 + width
+                ry2 = ry1 + height
+                sub = (
+                    frame
+                    if (rx1 == 0 and ry1 == 0 and width == mon.width and height == mon.height)
+                    else frame[ry1:ry2, rx1:rx2]
+                )
+                return sub, "dxgi"
 
         sct = self._get_mss()
         raw = sct.grab({"left": left, "top": top, "width": width, "height": height})
