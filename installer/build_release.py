@@ -36,15 +36,24 @@ def read_project_version() -> str:
 
 
 def find_uv() -> str:
-    found = shutil.which("uv")
-    if found:
-        return found
+    candidates: list[str] = []
     for cand in (
         Path.home() / ".local" / "bin" / "uv.exe",
         Path.home() / ".cargo" / "bin" / "uv.exe",
+        Path(sys.executable).parent / "uv.exe",
     ):
         if cand.is_file():
-            return str(cand)
+            candidates.append(str(cand))
+    found = shutil.which("uv")
+    if found and found not in candidates:
+        candidates.append(found)
+    for exe in candidates:
+        try:
+            r = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=10)
+            if r.returncode == 0:
+                return exe
+        except Exception:
+            pass
     raise RuntimeError("`uv` is required to build the standalone Windows runtime. Install from https://astral.sh/uv.")
 
 
@@ -223,7 +232,21 @@ def build_bundle(out_dir: Path, *, python_version: str = "3.12", skip_smoke: boo
         shutil.copytree(src_py, runtime_dir, symlinks=False)
 
     py_exe = runtime_dir / "python.exe"
-    _run([uv, "pip", "install", "--python", str(py_exe), "--no-cache", str(REPO_ROOT)])
+    ext_managed = runtime_dir / "EXTERNALLY-MANAGED"
+    if ext_managed.is_file():
+        ext_managed.unlink()
+    _run(
+        [
+            uv,
+            "pip",
+            "install",
+            "--python",
+            str(py_exe),
+            "--break-system-packages",
+            "--no-cache",
+            str(REPO_ROOT),
+        ]
+    )
 
     _prune_runtime(runtime_dir)
     _write_launchers(bundle_dir, version)
