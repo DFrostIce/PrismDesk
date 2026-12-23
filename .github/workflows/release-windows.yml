@@ -110,18 +110,19 @@ jobs:
           if ($exists) {
             gh release upload $tag @assets --clobber
           } else {
-            $notes = @"
-## PrismDesk $tag
-
-### Install options (Windows 10/11 x64)
-1. **1-line PowerShell installer (recommended, no SmartScreen warning):**
-   ``````powershell
-   irm https://raw.githubusercontent.com/DFrostIce/PrismDesk/$tag/install.ps1 | iex
-   ``````
-2. **Windows Setup Wizard:** Download ``PrismDesk-v$ver-Setup-x64.exe`` below (per-user install, adds ``prismdesk`` to PATH, includes Add/Remove Programs uninstaller).
-3. **Portable ZIP:** Download ``PrismDesk-v$ver-Windows-x64-portable.zip``, unzip anywhere, and run ``prismdesk-doctor.cmd``.
-
-*Note: The standalone ``.exe`` installer is unsigned, so Windows SmartScreen may show "More info -> Run anyway" on first launch. Verify downloads against ``SHA256SUMS.txt`` or use the PowerShell one-liner above.*
-"@
-            gh release create $tag @assets --title "PrismDesk $tag" --notes $notes
+            $notes = @(
+              "## PrismDesk $tag",
+              "",
+              "### Install options (Windows 10/11 x64)",
+              "1. **1-line PowerShell installer (recommended, no SmartScreen warning):**",
+              '   ```powershell',
+              "   irm https://raw.githubusercontent.com/DFrostIce/PrismDesk/$tag/install.ps1 | iex",
+              '   ```',
+              "2. **Windows Setup Wizard:** Download ``PrismDesk-v$ver-Setup-x64.exe`` below (per-user install, adds ``prismdesk`` to PATH, includes Add/Remove Programs uninstaller).",
+              "3. **Portable ZIP:** Download ``PrismDesk-v$ver-Windows-x64-portable.zip``, unzip anywhere, and run ``prismdesk-doctor.cmd``.",
+              "",
+              '*Note: The standalone `.exe` installer is unsigned, so Windows SmartScreen may show "More info -> Run anyway" on first launch. Verify downloads against `SHA256SUMS.txt` or use the PowerShell one-liner above.*'
+            ) -join "`n"
+            $notes | Set-Content -Path "dist\release-notes.md" -Encoding UTF8
+            gh release create $tag @assets --title "PrismDesk $tag" --notes-file "dist\release-notes.md"
           }
