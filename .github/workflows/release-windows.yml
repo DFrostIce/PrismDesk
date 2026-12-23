@@ -54,9 +54,12 @@ jobs:
         id: bundle
         shell: pwsh
         run: |
-          $json = python installer/build_release.py --out-dir dist --python-version 3.12 | Select-Object -Last 6
-          $ver = python -c "import pathlib, re; print(re.search(r'^version\s*=\s*\"([^\"]+)\"', pathlib.Path('pyproject.toml').read_text(), re.M).group(1))"
+          python installer/build_release.py --out-dir dist --python-version 3.12
+          if ($LASTEXITCODE -ne 0) { throw "build_release.py failed with exit code $LASTEXITCODE" }
+          $ver = (python -c 'import prismdesk; print(prismdesk.__version__)').Trim()
+          if (-not $ver) { throw "Failed to read PrismDesk version" }
           "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Resolved PrismDesk version: $ver"
 
       - name: Build Inno Setup GUI installer (.exe)
         shell: pwsh
