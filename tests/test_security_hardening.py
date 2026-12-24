@@ -350,12 +350,13 @@ def test_real_dpapi_round_trip():
 
 def test_generated_token_not_written_to_captured_logs(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    monkeypatch.setattr(sys.stderr, "isatty", lambda: False, raising=False)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True, raising=False)
     cli._announce_generated_token("abcdefghijklmnop", "127.0.0.1", 8765)
     err = capsys.readouterr().err
     assert "abcdefghijklmnop" not in err
-    assert "abcd..." in err
+    assert "abcd" not in err
     saved = tmp_path / "PrismDesk" / "http_token_8765.txt"
+    assert str(saved) in err
     assert saved.read_text().strip() == "abcdefghijklmnop"
 
 

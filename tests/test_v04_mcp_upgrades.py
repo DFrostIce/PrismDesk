@@ -255,5 +255,18 @@ def test_mcp_keeps_34_tools_and_exposes_som_params():
             assert "som" in props, f"Missing som param on {tool_name}"
             assert "som_max" in props, f"Missing som_max param on {tool_name}"
             assert "diff_only" in props, f"Missing diff_only param on {tool_name}"
+
+        # Every tool must declare all four explicit boolean MCP ToolAnnotations hints
+        for name, tool in by_name.items():
+            ann = tool.annotations
+            assert ann is not None, f"Missing ToolAnnotations on {name}"
+            for hint in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+                val = getattr(ann, hint, None)
+                assert isinstance(val, bool), f"{name} missing boolean {hint} (got {val!r})"
+        assert by_name["screenshot"].annotations.readOnlyHint is True
+        assert by_name["screenshot"].annotations.destructiveHint is False
+        assert by_name["act"].annotations.readOnlyHint is False
+        assert by_name["act"].annotations.destructiveHint is True
+        assert by_name["browser_open"].annotations.openWorldHint is True
     finally:
         rt.close()

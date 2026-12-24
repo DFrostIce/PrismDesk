@@ -15,7 +15,7 @@ from typing import Annotated, Any, Literal, Optional
 
 import anyio
 from mcp.server.fastmcp import FastMCP
-from mcp.types import ImageContent, TextContent
+from mcp.types import ImageContent, TextContent, ToolAnnotations
 from pydantic import Field
 
 from . import __version__, ensure_dpi_aware
@@ -2978,7 +2978,10 @@ def create_server(
 
     # ---- Vision Tools ----
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     async def screenshot(
         monitor: MonitorParam = None,
         format: FormatParam = rt.default_format,
@@ -3030,7 +3033,10 @@ def create_server(
             som_max,
         )
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     async def zoom(
         x: int = Field(..., description="Left canonical X px of crop region."),
         y: int = Field(..., description="Top canonical Y px of crop region."),
@@ -3063,7 +3069,10 @@ def create_server(
 
     frames = deque(maxlen=100)
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=False),
+    )
     async def frame_stream(
         action: Literal["start", "read", "stop"],
         region: tuple[int, int, int, int] | None = None,
@@ -3139,7 +3148,10 @@ def create_server(
                            data=base64.b64encode(data).decode("ascii")) for _, _, data in batch),
         ]
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     async def watch_screen(
         timeout_ms: int = Field(
             default=5000, ge=50, le=120000, description="Max ms to watch for screen changes or color match (default 5000, up to 120000)."
@@ -3216,7 +3228,10 @@ def create_server(
 
     # ---- Windows UI Automation Tools ----
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     async def inspect_ui(
         hwnd: Optional[int] = Field(
             default=None, description="Optional window handle to inspect (default: active foreground window)."
@@ -3251,7 +3266,10 @@ def create_server(
             max_dim,
         )
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False),
+    )
     async def click_element(
         name: Optional[str] = Field(
             default=None, description="Case-insensitive element name or substring e.g. 'Save' or 'Search'."
@@ -3305,7 +3323,10 @@ def create_server(
 
     # ---- Batched & Single Input Action Tools ----
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False),
+    )
     async def act(
         actions: list[Action] = Field(
             ...,
@@ -3347,7 +3368,10 @@ def create_server(
             diff_only,
         )
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False),
+    )
     async def click(
         x: int = Field(..., description="Canonical X px."),
         y: int = Field(..., description="Canonical Y px."),
@@ -3380,7 +3404,10 @@ def create_server(
             True,
         )
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False),
+    )
     async def drag(
         start_x: int = Field(..., description="Start canonical X px."),
         start_y: int = Field(..., description="Start canonical Y px."),
@@ -3420,7 +3447,10 @@ def create_server(
             True,
         )
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
+    )
     async def scroll(
         direction: ScrollDirection = Field(
             default="down", description="Direction: up|down|left|right (default 'down')."
@@ -3450,7 +3480,10 @@ def create_server(
             True,
         )
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False),
+    )
     async def type_text(
         text: str = Field(..., description="Literal UTF-8 text to type."),
         method: TypeMethod = Field(
@@ -3481,7 +3514,10 @@ def create_server(
             True,
         )
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False),
+    )
     async def keypress(
         keys: list[str] = Field(
             ...,
@@ -3511,7 +3547,10 @@ def create_server(
             True,
         )
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     async def wait(
         ms: int = Field(default=500, ge=0, le=10000, description="Sleep ms 0..10000 (default 500)."),
         monitor: MonitorParam = None,
@@ -3537,7 +3576,10 @@ def create_server(
 
     # ---- Desktop, App & Workspace Tools ----
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     async def get_state(
         monitor: MonitorParam = None,
         max_dim: MaxDimParam = rt.default_max_dim,
@@ -3545,7 +3587,10 @@ def create_server(
         """Query Windows desktop state (monitors, active window, cursor, cursor_speed, safety/mode, user messages) in <2 ms."""
         return await anyio.to_thread.run_sync(rt._get_state_sync, monitor, max_dim)
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     async def list_windows(
         monitor: MonitorParam = None,
         max_dim: MaxDimParam = rt.default_max_dim,
@@ -3558,7 +3603,10 @@ def create_server(
             rt._list_windows_sync, monitor, max_dim, include_minimized
         )
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     async def focus_window(
         hwnd: Optional[int] = Field(default=None, description="Exact Win32 window handle from list_windows."),
         title_regex: Optional[str] = Field(
@@ -3576,7 +3624,10 @@ def create_server(
             rt._focus_window_sync, hwnd, title_regex, process_name, pid, monitor, max_dim
         )
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True),
+    )
     async def launch_app(
         target: str = Field(
             ...,
@@ -3589,7 +3640,10 @@ def create_server(
         """Launch a Windows application, file, settings URI, or URL directly."""
         return await anyio.to_thread.run_sync(rt._launch_app_sync, target, args)
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
+    )
     async def switch_desktop(
         direction: DesktopDirection = Field(
             ..., description="Windows Virtual Desktop action: 'left', 'right', or 'new'."
@@ -3605,7 +3659,10 @@ def create_server(
             rt._switch_desktop_sync, direction, monitor, screenshot, format, quality, max_dim
         )
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False),
+    )
     async def clipboard(
         action: ClipboardAction = Field(
             default="get", description="Operation: get|set|clear (default 'get')."
@@ -3619,7 +3676,10 @@ def create_server(
 
     # ---- Screen Overlay, Confirmations & Control Mode Tools ----
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
+    )
     async def overlay_draw(
         items: list[OverlayItem] = Field(
             ...,
@@ -3639,7 +3699,10 @@ def create_server(
             rt._overlay_draw_sync, dicts, replace, monitor, max_dim
         )
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     async def overlay_clear(
         ids: Optional[list[str]] = Field(
             default=None, description="Optional list of specific annotation IDs to remove; omit to clear all."
@@ -3648,7 +3711,10 @@ def create_server(
         """Clear AI-drawn visual annotations from the screen."""
         return await anyio.to_thread.run_sync(rt._overlay_clear_sync, ids)
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=False),
+    )
     async def confirm_action(
         title: str = Field(..., description="Short action title e.g. 'Send Email' or 'Delete Folder'."),
         description: str = Field(..., description="Clear summary of what will happen if allowed."),
@@ -3682,7 +3748,10 @@ def create_server(
             agent_id,
         )
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     async def set_control_mode(
         mode: Optional[ControlMode] = Field(
             default=None,
@@ -3734,12 +3803,18 @@ def create_server(
             exclude_apps,
         )
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     async def resume_control() -> list[TextContent]:
         """Clear a human-takeover or double-Esc pause so desktop actions can run again (prompts user for approval after emergency stops)."""
         return await anyio.to_thread.run_sync(rt._resume_control_sync)
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=False),
+    )
     async def listen_for_user(
         timeout_ms: int = Field(
             default=30000,
@@ -3753,7 +3828,10 @@ def create_server(
 
     # ---- Zero-Cursor-Steal Backend 1: Background Window Mode ----
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     async def bg_screenshot(
         hwnd: int = Field(..., description="Target Win32 window handle from list_windows."),
         format: FormatParam = rt.default_format,
@@ -3779,7 +3857,10 @@ def create_server(
             rt._bg_screenshot_sync, hwnd, format, quality, max_dim, diff_only, som, som_max
         )
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False),
+    )
     async def bg_action(
         hwnd: int = Field(..., description="Target Win32 window handle from list_windows."),
         action: BgActionKind = Field(
@@ -3842,7 +3923,10 @@ def create_server(
 
     # ---- Zero-Cursor-Steal Backend 2: Independent Background Browser Pool (CDP) ----
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True),
+    )
     async def browser_open(
         url: str = Field(..., description="URL to open in the isolated background browser e.g. 'https://example.com'."),
         headless: bool = Field(
@@ -3886,7 +3970,10 @@ def create_server(
             agent_id,
         )
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     async def browser_screenshot(
         format: FormatParam = rt.default_format,
         quality: QualityParam = 82,
@@ -3926,7 +4013,10 @@ def create_server(
             som_max,
         )
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False),
+    )
     async def browser_dom(
         max_elements: int = Field(
             default=100, ge=5, le=300, description="Max interactive visible DOM elements to return (default 100)."
@@ -3939,7 +4029,10 @@ def create_server(
         """Extract visible interactive DOM elements (text, CSS selectors, bounding boxes) from a background CDP browser session."""
         return await anyio.to_thread.run_sync(rt._browser_dom_sync, max_elements, session_id)
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True),
+    )
     async def browser_act(
         action: BrowserToolAction = Field(
             ...,
@@ -4048,7 +4141,10 @@ def create_server(
 
     # ---- Multi-Agent Coordination: Cross-Process Resource Locks & Task Audit Ledger ----
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
+    )
     async def resource_lock(
         action: ResourceLockAction = Field(
             ...,
@@ -4088,7 +4184,10 @@ def create_server(
             rt._resource_lock_sync, action, resource, agent_id, ttl_s, wait_ms, force, metadata
         )
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False),
+    )
     async def task_record(
         action: TaskRecordAction = Field(
             ...,
@@ -4182,7 +4281,10 @@ def create_server(
 
     # ---- Zero-Cursor-Steal Backend 3: Isolated Windows Sandbox / VM / Remote Target ----
 
-    @mcp.tool(structured_output=False)
+    @mcp.tool(
+        structured_output=False,
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True),
+    )
     async def remote_target(
         action: RemoteTargetAction = Field(
             ...,

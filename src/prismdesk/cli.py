@@ -316,20 +316,12 @@ def _run_disconnect(argv: list[str]) -> int:
 
 
 def _announce_generated_token(token: str, host: str, port: int) -> str | None:
-    """Show an auto-generated HTTP token without leaking it into captured logs.
+    """Persist an auto-generated HTTP Bearer token to disk without ever printing it to stderr/logs.
 
-    Interactive console: print it. Otherwise (stderr captured by another app's log), write it to
-    %LOCALAPPDATA%\\PrismDesk\\http_token_<port>.txt and print only the path and a short prefix.
-    Returns the written token file path (or None if printed to interactive stderr).
+    Writes the token to %LOCALAPPDATA%\\PrismDesk\\http_token_<port>.txt (user-only directory ACLs,
+    removed on clean shutdown) and prints only the file path so secret values never appear in logs.
     """
     url = f"http://{host}:{port}"
-    try:
-        interactive = sys.stderr.isatty()
-    except Exception:
-        interactive = False
-    if interactive:
-        print(f"[prismdesk] Generated session Bearer token for {url}: {token}", file=sys.stderr)
-        return None
     base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
     folder = os.path.join(base, "PrismDesk")
     path = os.path.join(folder, f"http_token_{int(port)}.txt")
@@ -339,14 +331,14 @@ def _announce_generated_token(token: str, host: str, port: int) -> str | None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(token + "\n")
         print(
-            f"[prismdesk] Generated session Bearer token for {url} ({token[:4]}...) saved to {path}",
+            f"[prismdesk] Generated session Bearer token for {url}; saved to {path}",
             file=sys.stderr,
         )
         return path
     except OSError:
         print(
-            f"[prismdesk] Generated session Bearer token for {url} ({token[:4]}...); could not save it. "
-            "Pass --auth-token-file or set PRISMDESK_AUTH_TOKEN to choose your own.",
+            f"[prismdesk] Generated session Bearer token for {url}, but could not save token file. "
+            "Pass --auth-token-file or set PRISMDESK_AUTH_TOKEN to provide your own.",
             file=sys.stderr,
         )
         return None
