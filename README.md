@@ -288,3 +288,5 @@ Additional environment variables:
 
 - Licensed under the **MIT License** — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - For security model details and vulnerability reporting, see [SECURITY.md](SECURITY.md).
+
+[![M8ven Score](https://m8ven.ai/badge/mcp/dfrostice-prismdesk-837mq8?v=97486295baa2b9cfc088783ae42b5eef)](https://m8ven.ai/mcp/dfrostice-prismdesk-837mq8?s=readme)
