@@ -22,6 +22,8 @@ import time
 from collections import deque
 from typing import Any, Callable
 
+from .job_object import assign_child_to_job
+
 log = logging.getLogger("prismdesk.tray")
 
 ALLOWED_COMMANDS = frozenset({"pause", "guide", "toggle_bar"})
@@ -224,6 +226,7 @@ class TrayController:
                     bufsize=1,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
+                assign_child_to_job(self._proc)
             except Exception as exc:
                 log.warning("Could not start tray icon: %s", exc)
                 self._proc = None

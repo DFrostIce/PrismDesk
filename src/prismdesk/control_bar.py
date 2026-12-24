@@ -19,6 +19,7 @@ from PIL import Image, ImageDraw
 
 from .coords import list_monitors
 from .input_engine import CursorSpeedPreset
+from .job_object import assign_child_to_job
 from .safety import ControlMode, SafetySnapshot
 
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
@@ -297,6 +298,7 @@ class ContinuousVoiceDictation:
                 bufsize=1,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            assign_child_to_job(proc)
         except Exception as exc:
             with self._lock:
                 self._active = False

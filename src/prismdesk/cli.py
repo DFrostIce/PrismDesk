@@ -15,6 +15,12 @@ from mcp.server.stdio import stdio_server
 
 from .browser_installer import install_managed_browser, uninstall_managed_browser
 from .capture import DEFAULT_IMAGE_FORMAT
+from .client_connect import (
+    CLIENT_SPECS,
+    connect_client,
+    disconnect_client,
+    list_clients,
+)
 from .coords import DEFAULT_MAX_DIM
 from .doctor import format_doctor_report, run_doctor
 from .overlay import CAPTURE_VISIBLE_DEFAULT, parse_capture_visible
@@ -202,6 +208,111 @@ def _run_uninstall_browser(argv: list[str]) -> int:
     res = uninstall_managed_browser()
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1
+
+
+def _run_connect(argv: list[str]) -> int:
+    supported = sorted(CLIENT_SPECS.keys())
+    p = argparse.ArgumentParser(
+        prog="prismdesk connect",
+        description=(
+            "Auto-register PrismDesk as an MCP server in an AI client's config file "
+            "(atomic write, preserves existing servers and UTF-8 BOM). "
+            f"Clients: {', '.join(supported)}, or `list`."
+        ),
+    )
+    p.add_argument(
+        "client",
+        nargs="?",
+        default="list",
+        help=f"Target client ({', '.join(supported)}) or 'list' to inspect detected clients.",
+    )
+    p.add_argument("--name", default="prismdesk", help="MCP server key name (default: prismdesk).")
+    p.add_argument("--path", default=None, help="Override target config file path.")
+    p.add_argument("--show-bar", action="store_true", help="Include --show-bar in registered args.")
+    p.add_argument("--hands-free", action="store_true", help="Include --hands-free in registered args.")
+    p.add_argument("--guide", action="store_true", help="Include --guide in registered args.")
+    p.add_argument("--capture-visible", default=None, help="Include --capture-visible <spec> in registered args.")
+    p.add_argument("--dry-run", action="store_true", help="Preview changes without modifying the config file.")
+    p.add_argument("--json", action="store_true", help="Print machine-readable JSON output.")
+    ns = p.parse_args(argv)
+
+    if str(ns.client).strip().lower() == "list":
+        rows = list_clients(server_name=ns.name)
+        if ns.json:
+            print(json.dumps({"ok": True, "clients": rows}, indent=2, ensure_ascii=False))
+        else:
+            print("PrismDesk MCP Client Status")
+            print("=" * 60)
+            for r in rows:
+                state = "CONNECTED" if r["connected"] else ("detected" if r["detected"] else "not found")
+                print(f"  {r['client']:<15} [{state:<9}]  {r['config_path']}")
+            print("\nConnect with: prismdesk connect <client>")
+        return 0
+
+    extra_args: list[str] = []
+    if ns.show_bar:
+        extra_args.append("--show-bar")
+    if ns.hands_free:
+        extra_args.append("--hands-free")
+    if ns.guide:
+        extra_args.append("--guide")
+    if ns.capture_visible:
+        extra_args.extend(["--capture-visible", ns.capture_visible])
+
+    try:
+        res = connect_client(
+            ns.client,
+            server_name=ns.name,
+            config_path=ns.path,
+            extra_args=extra_args or None,
+            dry_run=ns.dry_run,
+        )
+    except Exception as exc:
+        print(f"[prismdesk] Failed to connect client: {exc}", file=sys.stderr)
+        return 1
+
+    if ns.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        prefix = "[dry-run] Would register" if res["dry_run"] else "Registered"
+        print(f"[prismdesk] {prefix} '{res['server_name']}' for {res['label']} in {res['config_path']}")
+        print(f"[prismdesk] Restart {res['label']} to load PrismDesk.")
+    return 0
+
+
+def _run_disconnect(argv: list[str]) -> int:
+    supported = sorted(CLIENT_SPECS.keys())
+    p = argparse.ArgumentParser(
+        prog="prismdesk disconnect",
+        description=f"Remove PrismDesk from an MCP client's config file ({', '.join(supported)}).",
+    )
+    p.add_argument("client", help=f"Target client ({', '.join(supported)}).")
+    p.add_argument("--name", default="prismdesk", help="MCP server key name (default: prismdesk).")
+    p.add_argument("--path", default=None, help="Override target config file path.")
+    p.add_argument("--dry-run", action="store_true", help="Preview without modifying the config file.")
+    p.add_argument("--json", action="store_true", help="Print machine-readable JSON output.")
+    ns = p.parse_args(argv)
+
+    try:
+        res = disconnect_client(
+            ns.client,
+            server_name=ns.name,
+            config_path=ns.path,
+            dry_run=ns.dry_run,
+        )
+    except Exception as exc:
+        print(f"[prismdesk] Failed to disconnect client: {exc}", file=sys.stderr)
+        return 1
+
+    if ns.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        if res["removed"]:
+            prefix = "[dry-run] Would remove" if res["dry_run"] else "Removed"
+            print(f"[prismdesk] {prefix} '{res['server_name']}' from {res['label']} ({res['config_path']})")
+        else:
+            print(f"[prismdesk] '{res['server_name']}' was not present in {res['label']} ({res['config_path']})")
+    return 0
 
 
 def _announce_generated_token(token: str, host: str, port: int) -> str | None:
@@ -413,6 +524,10 @@ def main(argv: list[str] | None = None) -> int:
         return _run_install_browser(raw_argv[1:])
     if raw_argv and raw_argv[0] == "uninstall-browser":
         return _run_uninstall_browser(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "connect":
+        return _run_connect(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "disconnect":
+        return _run_disconnect(raw_argv[1:])
 
     args = _build_parser().parse_args(raw_argv)
 

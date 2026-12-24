@@ -5,13 +5,13 @@
 <h1 align="center">PrismDesk</h1>
 
 <p align="center">
-  <strong>Universal Windows Computer-Use MCP Server</strong><br/>
-  Multi-backend zero-interference routing · 60 Hz DXGI vision &amp; reflexes · Liquid Glass HUD &amp; Live PiP · Hardware-aware human-takeover safety
+  <strong>Zero-Cursor-Steal Windows Computer-Use &amp; Multi-Agent MCP Server</strong><br/>
+  4-tier background routing (CDP pool · occluded Win32 · Child Sessions · RDP) · Set-of-Mark &amp; DXGI reflexes · Luminous Aurora HUD/PiP · Hardware-aware safety
 </p>
 
 ---
 
-PrismDesk gives **any** MCP-compatible AI client (Claude Desktop, Claude Code, Cursor, VS Code, Windsurf, LM Studio, Ollama, custom agents, etc.) fast, safe, visual control over Windows — with zero proprietary AI bridges or vendor lock-in.
+Unlike foreground-only desktop controllers that hijack your mouse and window focus, **PrismDesk** lets **any** MCP-compatible AI client (Claude Desktop, Claude Code, Cursor, Antigravity, VS Code, Windsurf, Codex, Ollama, custom agents) drive parallel browsers, background Windows apps, and isolated Windows Child Sessions while **your real mouse and desktop stay free**, with one-command `prismdesk connect <client>` setup and zero vendor lock-in.
 
 ## Showcase
 
@@ -129,7 +129,18 @@ PrismDesk does **not** commit third-party `.exe`/`.dll` binaries. To use native 
 
 ## Connecting Any MCP Client
 
-### Standard `stdio` (Recommended for Local Clients)
+### 1-Command Auto-Connect (`prismdesk connect`)
+
+Register PrismDesk automatically in Claude Desktop, Claude Code, Cursor, Antigravity, VS Code, Windsurf, or Codex (preserves existing MCP servers and UTF-8 BOM, atomic write):
+
+```powershell
+prismdesk connect list              # see detected MCP clients & status
+prismdesk connect claude-desktop    # or: claude-code, cursor, antigravity, vscode, windsurf, codex
+prismdesk connect cursor --show-bar # pass startup flags like --show-bar / --guide / --hands-free
+prismdesk disconnect cursor         # remove cleanly anytime
+```
+
+### Manual `stdio` JSON (Any MCP Client)
 
 Point any MCP client (Claude Desktop, Claude Code, Cursor, VS Code, LM Studio, etc.) at the installed `prismdesk` executable (or `run-mcp.cmd`):
 
@@ -208,6 +219,8 @@ Each PrismDesk process writes an activity log to `%LOCALAPPDATA%\PrismDesk\logs\
 | CLI Flag | Default | Description |
 |---|---|---|
 | `doctor` | — | Subcommand: run environment diagnostics & print ready-to-paste MCP client config (`--json`, `--no-speech`) |
+| `connect` | — | Subcommand: auto-register PrismDesk in `claude-desktop`, `claude-code`, `cursor`, `antigravity`, `vscode`, `windsurf`, `codex`, or `list` (`--dry-run`, `--show-bar`, `--guide`, `--hands-free`, `--json`) |
+| `disconnect` | — | Subcommand: cleanly remove PrismDesk from an MCP client config (`--dry-run`, `--json`) |
 | `setup-msrdpex` | — | Subcommand: download & SHA-256 verify Devolutions `MsRdpEx` (`--version`, `--arch`, `--force`) |
 | `install-child-autostart` | — | Subcommand: add the Child-Session-only worker to Windows Startup (`--port`) |
 | `uninstall-child-autostart` | — | Subcommand: remove the Child Session Startup shortcut & HKCU Run entry |

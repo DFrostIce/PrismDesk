@@ -35,6 +35,7 @@ from .browser_installer import (
     is_headless_shell_executable,
 )
 from .capture import CapturedFrame, ImageFormat, MIME_TYPES, draw_som_marks, encode_image
+from .job_object import assign_child_to_job
 
 BrowserActionKind = Literal[
     "click",
@@ -675,6 +676,7 @@ class BackgroundBrowserCDP:
                 stderr=subprocess.DEVNULL,
                 creationflags=creationflags,
             )
+            assign_child_to_job(self._proc)
 
             # Wait for DevTools HTTP endpoint (tolerate exit code 0 when Chromium de-elevates)
             deadline = time.monotonic() + 25.0

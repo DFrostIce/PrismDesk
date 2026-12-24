@@ -28,6 +28,7 @@ from typing import Any
 
 from .coords import list_monitors
 from .input_engine import CursorSpeedPreset
+from .job_object import assign_child_to_job
 from .safety import ControlMode, SafetySnapshot
 
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
@@ -2171,6 +2172,7 @@ def run_glass_subprocess_bridge(controller: Any) -> None:
         bufsize=1,
         creationflags=creationflags,
     )
+    assign_child_to_job(proc)
     assert proc.stdin is not None and proc.stdout is not None
 
     confirm_waiters: dict[str, dict[str, Any]] = {}
