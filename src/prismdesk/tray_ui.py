@@ -92,13 +92,21 @@ def build_tooltip(status: dict[str, Any], now: float | None = None) -> str:
     if status.get("error"):
         return f"PrismDesk: {status['error']}"[:_TOOLTIP_MAX]
     mode = MODE_LABELS.get(str(status.get("mode")), str(status.get("mode") or "?"))
-    lines = [f"PrismDesk {status.get('version', '')} · {mode} · {state_word(status, now)}".strip()]
-    transport = status.get("transport") or "stdio"
-    if status.get("http_url"):
-        transport = f"HTTP {status['http_url']}"
-    if status.get("remote_url"):
-        transport += " · remote connected"
-    lines.append(transport)
+    inst_count = int(status.get("instance_count") or 1)
+    if inst_count > 1:
+        lines = [f"PrismDesk {status.get('version', '')} · {inst_count} clients · {state_word(status, now)}".strip()]
+        insts = status.get("instances") or []
+        names = list(dict.fromkeys(str(i.get("client") or f"PID {i.get('pid')}") for i in insts))
+        if names:
+            lines.append(", ".join(names))
+    else:
+        lines = [f"PrismDesk {status.get('version', '')} · {mode} · {state_word(status, now)}".strip()]
+        transport = status.get("transport") or "stdio"
+        if status.get("http_url"):
+            transport = f"HTTP {status['http_url']}"
+        if status.get("remote_url"):
+            transport += " · remote connected"
+        lines.append(transport)
     act = status.get("activity") or {}
     recent = act.get("recent") or []
     if recent:
@@ -114,14 +122,33 @@ def build_menu_model(status: dict[str, Any], now: float | None = None) -> list[d
     """
     mode = str(status.get("mode") or "supervised")
     paused = bool(status.get("paused"))
-    model: list[dict[str, Any]] = [
-        {"kind": "info", "text": f"PrismDesk {status.get('version', '')} (PID {status.get('pid', '?')})"},
-        {"kind": "info", "text": f"Mode: {MODE_LABELS.get(mode, mode)} · {state_word(status, now)}"},
-    ]
-    if status.get("http_url"):
-        model.append({"kind": "info", "text": f"Transport: HTTP {status['http_url']}"})
+    inst_count = int(status.get("instance_count") or 1)
+    instances = status.get("instances") or []
+    if inst_count > 1 and instances:
+        model: list[dict[str, Any]] = [
+            {"kind": "info", "text": f"PrismDesk {status.get('version', '')} · {inst_count} active clients"},
+            {"kind": "info", "text": f"State: {state_word(status, now)}"},
+        ]
+        client_items = []
+        for inst in instances:
+            cname = str(inst.get("client") or "MCP Client")
+            ipid = inst.get("pid", "?")
+            imode = MODE_LABELS.get(str(inst.get("mode")), str(inst.get("mode") or "Supervised"))
+            istate = state_word(inst, now)
+            calls = int((inst.get("activity") or {}).get("total", 0))
+            client_items.append(
+                {"kind": "info", "text": f"{cname} (PID {ipid}) · {imode} · {istate} · {calls} calls"}
+            )
+        model.append({"kind": "submenu", "text": f"Connected clients ({inst_count})", "items": client_items})
     else:
-        model.append({"kind": "info", "text": f"Transport: {status.get('transport') or 'stdio'}"})
+        model = [
+            {"kind": "info", "text": f"PrismDesk {status.get('version', '')} (PID {status.get('pid', '?')})"},
+            {"kind": "info", "text": f"Mode: {MODE_LABELS.get(mode, mode)} · {state_word(status, now)}"},
+        ]
+        if status.get("http_url"):
+            model.append({"kind": "info", "text": f"Transport: HTTP {status['http_url']}"})
+        else:
+            model.append({"kind": "info", "text": f"Transport: {status.get('transport') or 'stdio'}"})
     if status.get("remote_url"):
         model.append({"kind": "info", "text": f"Remote target: {status['remote_url']}"})
     if status.get("autostart_installed"):
@@ -144,10 +171,18 @@ def build_menu_model(status: dict[str, Any], now: float | None = None) -> list[d
     model.append({"kind": "separator"})
     if status.get("bar_enabled"):
         model.append({"kind": "action", "id": "toggle_bar", "text": "Show/hide Command Bar (Ctrl+Alt+Space)", "enabled": True})
-    model.append({"kind": "action", "id": "pause", "text": "Pause AI control", "enabled": not paused})
-    model.append({"kind": "action", "id": "guide", "text": "Switch to Guide mode (read-only)", "enabled": mode != "guide"})
-    if paused:
-        model.append({"kind": "info", "text": "Resume with Ctrl+Alt+Shift+R or the Command Bar"})
+    if inst_count > 1:
+        all_paused = bool(status.get("all_paused", paused))
+        all_guide = bool(status.get("all_guide", mode == "guide"))
+        model.append({"kind": "action", "id": "pause", "text": f"Pause all AI control ({inst_count})", "enabled": not all_paused})
+        model.append({"kind": "action", "id": "guide", "text": f"Switch all to Guide mode (read-only)", "enabled": not all_guide})
+        if all_paused:
+            model.append({"kind": "info", "text": "Resume with Ctrl+Alt+Shift+R or the Command Bar"})
+    else:
+        model.append({"kind": "action", "id": "pause", "text": "Pause AI control", "enabled": not paused})
+        model.append({"kind": "action", "id": "guide", "text": "Switch to Guide mode (read-only)", "enabled": mode != "guide"})
+        if paused:
+            model.append({"kind": "info", "text": "Resume with Ctrl+Alt+Shift+R or the Command Bar"})
     return model
 
 

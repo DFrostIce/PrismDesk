@@ -163,7 +163,7 @@ Pass `"args": ["--show-bar"]` to show the Floating Command Bar immediately on st
 .\.venv\Scripts\prismdesk --http --host 127.0.0.1 --port 8765 --show-bar
 ```
 
-- When `--auth-token` / `PRISMDESK_AUTH_TOKEN` is omitted on loopback, PrismDesk generates a random per-session Bearer token. In an interactive console it prints it to `stderr`; when `stderr` is captured by another app, it saves it to `%LOCALAPPDATA%\PrismDesk\http_token_<port>.txt` and logs only the path and a short prefix.
+- When `--auth-token` / `PRISMDESK_AUTH_TOKEN` is omitted on loopback, PrismDesk generates a random per-session Bearer token, writes it to `%LOCALAPPDATA%\PrismDesk\http_token_<port>.txt` (removed on clean shutdown), and logs only the file path so secret values never appear in stderr or log output.
 - Prefer `--auth-token-file <path>` (or `PRISMDESK_AUTH_TOKEN`) over `--auth-token`, because command-line arguments are visible to other local processes.
 - Non-loopback bindings (e.g., `--host 0.0.0.0`) **require** an explicit `--auth-token` / `PRISMDESK_AUTH_TOKEN`.
 - Pass `Authorization: Bearer <token>` on all HTTP endpoints:
@@ -193,11 +193,12 @@ To control any remote Windows RDP session (remote PC, Windows Server, VM, or Clo
 
 ## System Tray Icon & Activity Log
 
-While PrismDesk runs, a prism icon sits in the Windows notification area so a background server is never invisible:
+While PrismDesk runs, a **single shared prism icon** sits in the Windows notification area so background servers are never invisible, even when multiple MCP clients (Antigravity, Claude, Cursor, Codex, etc.) are open at once:
 
+- **Single-Instance & Lazy UI:** Multiple open MCP clients coordinate via a kernel lock and shared instance registry so only **one** tray icon appears for the whole desktop (automatically failing over if the tray-owning client exits), and idle `stdio` clients do not boot the ~130 MB PySide6 Liquid Glass UI until `--show-bar` is passed or a tool actually runs.
 - **Color** shows the mode at a glance: cyan = Supervised, gold = Hands-Free, violet = Guide, rose with a pause symbol = paused.
-- **Hover** for mode, state (Idle/Working/Paused), transport (stdio or HTTP address), and the last tool call.
-- **Click** (left or right) for details, recent activity, and actions: *Open live activity log* (a console that follows the log), *Open Child Session worker log*, *Open logs folder*, *Show/hide Command Bar*, *Pause AI control*, and *Switch to Guide mode*. Double-click opens the live log.
+- **Hover** for mode, state (Idle/Working/Paused), connected clients / transport, and the last tool call.
+- **Click** (left or right) for details, connected clients, recent activity, and actions: *Open live activity log* (a console that follows the log), *Open Child Session worker log*, *Open logs folder*, *Show/hide Command Bar*, *Pause AI control* (pauses all connected PrismDesk instances), and *Switch to Guide mode* (switches all instances to read-only Guide mode). Double-click opens the live log.
 - The tray can only pause or reduce permissions; it never resumes control or enables Hands-Free, so an agent clicking it cannot escalate itself.
 
 Each PrismDesk process writes an activity log to `%LOCALAPPDATA%\PrismDesk\logs\prismdesk-<pid>.log` (tool name, outcome, and duration per call; never arguments, typed text, or screen content; 1 MB per file, kept 7 days). Use `--no-tray` and `--no-log-file` to turn these off. The Child Session worker runs without a tray icon.

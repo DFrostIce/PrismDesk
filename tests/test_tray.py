@@ -238,3 +238,129 @@ def test_tray_controller_embedded_sink_avoids_second_process():
     finally:
         ctl.stop()
         assert ctl.running is False
+
+
+# ---- Multi-instance single tray, broadcast de-escalation, and lazy Glass UI ----
+
+
+def test_instance_registry_tracks_peers_prunes_dead_and_broadcasts_deescalation_only(tmp_path):
+    reg_a = tray.InstanceRegistry(str(tmp_path), pid=1001)
+    reg_b = tray.InstanceRegistry(str(tmp_path), pid=1002)
+    reg_dead = tray.InstanceRegistry(str(tmp_path), pid=9999)
+
+    reg_a.register(_status(pid=1001, client="Antigravity"))
+    reg_b.register(_status(pid=1002, client="Codex", paused=True))
+    reg_dead.register(_status(pid=9999, client="DeadClient"))
+
+    live = reg_a.list_active(check_alive=lambda pid: pid in (1001, 1002))
+    assert [i["pid"] for i in live] == [1001, 1002]
+    assert not (tmp_path / "pid-9999.json").exists()  # pruned dead peer
+
+    # Only pause/guide can be broadcast (never resume or hands_free)
+    assert reg_a.broadcast_command("resume") is False
+    assert reg_a.broadcast_command("hands_free") is False
+    since = time.time() - 1.0
+    seen_a: set[str] = set()
+    seen_b: set[str] = set()
+    assert reg_a.broadcast_command("pause") is True
+    assert reg_a.poll_broadcast(since, seen_a) is None  # sender ignores own broadcast
+    assert reg_b.poll_broadcast(since, seen_b) == "pause"
+    assert reg_b.poll_broadcast(since, seen_b) is None  # deduped by seq
+
+    reg_a.unregister()
+    assert not (tmp_path / "pid-1001.json").exists()
+
+
+def test_multi_instance_aggregation_tooltip_and_menu():
+    own = _status(pid=1001, client="Antigravity", paused=False, mode="supervised")
+    peer = _status(pid=1002, client="Codex", paused=True, mode="guide")
+    agg = tray.aggregate_tray_status(own, [own, peer])
+    assert agg["instance_count"] == 2
+    assert agg["all_paused"] is False
+    assert agg["all_guide"] is False
+
+    tip = tray_ui.build_tooltip(agg, now=1010.0)
+    assert len(tip) <= 127
+    assert "2 clients" in tip
+    assert "Antigravity" in tip and "Codex" in tip
+
+    model = tray_ui.build_menu_model(agg, now=1010.0)
+    by_id = {i["id"]: i for i in model if i.get("id")}
+    assert "Pause all AI control (2)" == by_id["pause"]["text"]
+    assert by_id["pause"]["enabled"] is True
+    assert by_id["guide"]["enabled"] is True
+    clients_sub = next(i for i in model if i["kind"] == "submenu" and "Connected clients" in i["text"])
+    assert len(clients_sub["items"]) == 2
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="tray icon is Windows-only")
+def test_single_instance_tray_shares_one_host_broadcasts_and_fails_over(tmp_path):
+    pushed_a: list[dict] = []
+    pushed_b: list[dict] = []
+    cmds_a: list[str] = []
+    cmds_b: list[str] = []
+
+    reg_a = tray.InstanceRegistry(str(tmp_path), pid=2001)
+    reg_b = tray.InstanceRegistry(str(tmp_path), pid=2002)
+    ctl_a = tray.TrayController(
+        lambda: _status(pid=2001, client="Antigravity"),
+        cmds_a.append,
+        interval_s=0.25,
+        embedded_sink=lambda st: pushed_a.append(st) or True,
+        single_instance=True,
+        registry=reg_a,
+    )
+    ctl_b = tray.TrayController(
+        lambda: _status(pid=2002, client="Codex"),
+        cmds_b.append,
+        interval_s=0.25,
+        embedded_sink=lambda st: pushed_b.append(st) or True,
+        single_instance=True,
+        registry=reg_b,
+    )
+    try:
+        assert ctl_a.start() is True
+        assert ctl_a.owns_tray is True
+        assert ctl_b.start() is True
+        assert ctl_b.owns_tray is False  # second client does NOT spawn a duplicate tray icon
+        assert ctl_b._proc is None
+        assert len(pushed_b) == 0
+
+        # Triggering pause from tray owner A broadcasts to peer B
+        ctl_a.handle_embedded_command("pause")
+        assert cmds_a == ["pause"]
+        deadline = time.time() + 3.0
+        while not cmds_b and time.time() < deadline:
+            time.sleep(0.1)
+        assert cmds_b == ["pause"]
+
+        # Stopping A releases the lock so B seamlessly takes over the single tray icon
+        ctl_a.stop()
+        deadline = time.time() + 3.0
+        while not ctl_b.owns_tray and time.time() < deadline:
+            time.sleep(0.1)
+        assert ctl_b.owns_tray is True
+        assert len(pushed_b) >= 1
+    finally:
+        ctl_a.stop()
+        ctl_b.stop()
+
+
+def test_start_tray_does_not_eagerly_spawn_glass_ui_when_bar_hidden(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    runtime = PrismDeskRuntime(
+        enable_overlay=False,
+        enable_hooks=False,
+        enable_control_bar=True,
+        show_bar_on_start=False,
+        dry_run=True,
+    )
+    bar_starts: list[bool] = []
+    monkeypatch.setattr(runtime.control_bar, "start", lambda: bar_starts.append(True) or True)
+    monkeypatch.setattr(tray.TrayController, "start", lambda self: True)
+    try:
+        assert runtime.start_tray(transport="stdio") is True
+        assert bar_starts == []  # idle stdio startup must NOT eagerly boot 130 MB glass_ui
+        assert runtime._tray is not None and runtime._tray._single_instance is True
+    finally:
+        runtime.close()

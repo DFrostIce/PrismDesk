@@ -49,3 +49,22 @@ def test_job_object_off_windows_noop(monkeypatch):
     guard = job_object.ProcessJobGuard()
     assert guard.assign(12345) is False
     guard.close()
+
+
+def test_direct_python_command_imports_prismdesk():
+    cmd, env = job_object.direct_python_command(["-c", "import prismdesk; print(prismdesk.__version__)"])
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=15)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() != ""
+
+
+def test_is_pid_alive_and_client_name():
+    import os
+
+    assert job_object.is_pid_alive(os.getpid()) is True
+    assert job_object.is_pid_alive(0) is False
+    assert job_object.is_pid_alive(-5) is False
+    assert isinstance(job_object.detect_client_name(), str)
+    assert job_object._friendly_client_name("language_server_windows.exe") == "Antigravity"
+    assert job_object._friendly_client_name("codex.exe") == "Codex"
+    assert job_object._friendly_client_name("Cursor.exe") == "Cursor"

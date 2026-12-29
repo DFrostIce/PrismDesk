@@ -28,7 +28,7 @@ from typing import Any
 
 from .coords import list_monitors
 from .input_engine import CursorSpeedPreset
-from .job_object import assign_child_to_job
+from .job_object import assign_child_to_job, direct_python_command
 from .safety import ControlMode, SafetySnapshot
 
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
@@ -2150,8 +2150,7 @@ def run_glass_subprocess_bridge(controller: Any) -> None:
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     ex_bar = bool(getattr(controller, "exclude_bar_from_capture", controller.exclude_from_capture))
     ex_pip = bool(getattr(controller, "exclude_pip_from_capture", False))
-    cmd = [
-        sys.executable,
+    cmd, env = direct_python_command([
         "-u",
         "-m",
         "prismdesk.glass_ui",
@@ -2161,12 +2160,13 @@ def run_glass_subprocess_bridge(controller: Any) -> None:
         "1" if ex_pip else "0",
         "--initial-visible",
         "1" if controller._initial_visible else "0",
-    ]
+    ])
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        env=env,
         text=True,
         encoding="utf-8",
         bufsize=1,

@@ -16,6 +16,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import logging
+import os
 import subprocess
 import sys
 import threading
@@ -27,6 +28,34 @@ _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800
 _PROCESS_SET_QUOTA = 0x0100
 _PROCESS_TERMINATE = 0x0001
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
+_ERROR_ACCESS_DENIED = 5
+_TH32CS_SNAPPROCESS = 0x00000002
+
+_WRAPPER_EXES = frozenset({
+    "python.exe",
+    "pythonw.exe",
+    "prismdesk.exe",
+    "cmd.exe",
+    "conhost.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "uv.exe",
+    "uvx.exe",
+})
+
+_KNOWN_CLIENT_NAMES = (
+    ("language_server", "Antigravity"),
+    ("antigravity", "Antigravity"),
+    ("agy", "Antigravity"),
+    ("codex", "Codex"),
+    ("claude", "Claude"),
+    ("cursor", "Cursor"),
+    ("windsurf", "Windsurf"),
+    ("lm studio", "LM Studio"),
+    ("code", "VS Code"),
+)
 
 
 class _IO_COUNTERS(ctypes.Structure):
@@ -171,3 +200,170 @@ _GLOBAL_JOB = ProcessJobGuard()
 def assign_child_to_job(proc_or_pid: subprocess.Popen | int) -> bool:
     """Assign a managed PrismDesk worker subprocess to the process-wide Windows Job Object."""
     return _GLOBAL_JOB.assign(proc_or_pid)
+
+
+def direct_python_command(args: list[str]) -> tuple[list[str], dict[str, str] | None]:
+    """Return ``(argv, env)`` to run a child Python module without a redundant Windows venv shim.
+
+    On Windows inside a virtualenv, launching ``.venv\\Scripts\\python.exe`` keeps a ~5 MB launcher
+    stub process resident for the entire lifetime of the child. Using ``sys._base_executable`` with
+    the active ``sys.path`` exported via ``PYTHONPATH`` avoids that extra process while preserving
+    the exact virtualenv imports. Falls back to ``sys.executable`` everywhere else.
+    """
+    if sys.platform == "win32" and sys.prefix != sys.base_prefix:
+        base = getattr(sys, "_base_executable", "") or ""
+        if (
+            base
+            and os.path.isfile(base)
+            and os.path.normcase(base) != os.path.normcase(sys.executable)
+        ):
+            env = dict(os.environ)
+            seen: set[str] = set()
+            paths: list[str] = []
+            for entry in sys.path:
+                if not entry:
+                    continue
+                try:
+                    full = os.path.abspath(entry)
+                except OSError:
+                    continue
+                key = os.path.normcase(full)
+                if key not in seen and os.path.exists(full):
+                    seen.add(key)
+                    paths.append(full)
+            existing_pp = env.get("PYTHONPATH", "")
+            for entry in existing_pp.split(os.pathsep):
+                if not entry:
+                    continue
+                key = os.path.normcase(entry)
+                if key not in seen:
+                    seen.add(key)
+                    paths.append(entry)
+            if paths:
+                env["PYTHONPATH"] = os.pathsep.join(paths)
+            env["VIRTUAL_ENV"] = sys.prefix
+            scripts_dir = os.path.join(sys.prefix, "Scripts")
+            if os.path.isdir(scripts_dir):
+                cur_path = env.get("PATH", "")
+                if os.path.normcase(scripts_dir) not in os.path.normcase(cur_path).split(os.pathsep):
+                    env["PATH"] = scripts_dir + (os.pathsep + cur_path if cur_path else "")
+            return [base, *args], env
+    return [sys.executable, *args], None
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Return True if a process with ``pid`` currently exists."""
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    if pid_int == os.getpid():
+        return True
+    if sys.platform == "win32":
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+            k32.OpenProcess.restype = wt.HANDLE
+            k32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+            k32.GetExitCodeProcess.restype = wt.BOOL
+            k32.CloseHandle.argtypes = [wt.HANDLE]
+            k32.CloseHandle.restype = wt.BOOL
+            h = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid_int)
+            if not h:
+                return ctypes.get_last_error() == _ERROR_ACCESS_DENIED
+            try:
+                code = wt.DWORD(0)
+                if k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return int(code.value) == _STILL_ACTIVE
+                return True
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return True
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _friendly_client_name(exe_name: str) -> str:
+    stem = os.path.splitext(os.path.basename(exe_name))[0].strip()
+    low = stem.lower()
+    for prefix, label in _KNOWN_CLIENT_NAMES:
+        if low == prefix or low.startswith(prefix):
+            return label
+    return stem or "MCP Client"
+
+
+def detect_client_name(pid: int | None = None) -> str:
+    """Identify the host MCP client (e.g., Antigravity, Codex, Claude, Cursor) by walking parent PIDs."""
+    if sys.platform != "win32":
+        return "MCP Client"
+    try:
+        class _PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wt.DWORD),
+                ("cntUsage", wt.DWORD),
+                ("th32ProcessID", wt.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wt.DWORD),
+                ("cntThreads", wt.DWORD),
+                ("th32ParentProcessID", wt.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wt.DWORD),
+                ("szExeFile", wt.WCHAR * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+        k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = wt.BOOL
+        k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+
+        snap = k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+        if not snap or int(snap) == ctypes.c_void_p(-1).value:
+            return "MCP Client"
+        table: dict[int, tuple[int, str]] = {}
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                table[int(entry.th32ProcessID)] = (int(entry.th32ParentProcessID), str(entry.szExeFile))
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            k32.CloseHandle(snap)
+
+        cur = int(pid if pid is not None else os.getpid())
+        fallback: str | None = None
+        visited: set[int] = set()
+        for _ in range(10):
+            if cur in visited or cur not in table:
+                break
+            visited.add(cur)
+            ppid, _exe = table[cur]
+            if ppid <= 0 or ppid not in table:
+                break
+            _gppid, pexe = table[ppid]
+            low = pexe.lower()
+            if low not in _WRAPPER_EXES:
+                friendly = _friendly_client_name(pexe)
+                if low != "node.exe":
+                    return friendly
+                if fallback is None:
+                    fallback = friendly
+            cur = ppid
+        return fallback or "MCP Client"
+    except Exception:
+        return "MCP Client"

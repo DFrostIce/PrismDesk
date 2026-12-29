@@ -61,6 +61,7 @@ from .input_engine import (
     is_sensitive_launch_target,
     launch_application,
 )
+from .job_object import detect_client_name
 from .overlay import ScreenOverlay, parse_capture_visible, pick_agent_color
 from .safety import ControlMode, SafetyController, SafetySnapshot
 from .tray import ActivityLog, TrayController, data_dir as prismdesk_data_dir, install_activity_logging, logs_dir
@@ -250,6 +251,8 @@ class PrismDeskRuntime:
         self.activity = ActivityLog()
         self._tray: TrayController | None = None
         self._tray_info: dict[str, Any] = {"transport": "stdio", "http_url": None, "log_path": None}
+        self._show_bar_on_start = bool(show_bar_on_start)
+        self._client_name = detect_client_name()
         self._started_at = time.time()
         self._capture_visible: dict[str, bool] = parse_capture_visible(
             capture_visible,
@@ -273,7 +276,7 @@ class PrismDeskRuntime:
             on_clear_overlays=self._bar_clear_overlays,
             on_user_message=self._bar_user_message,
             on_stop_ai=self._bar_stop_ai,
-            on_tray_command=self._on_tray_command,
+            on_tray_command=self._on_embedded_tray_command,
         )
         self.safety = SafetyController(
             mode=mode,
@@ -476,6 +479,8 @@ class PrismDeskRuntime:
         self.overlay.start()
         self.control_bar.start()
         self.control_bar.sync_state(self.safety.snapshot(), self.input_engine.cursor_speed)
+        if self._tray is not None and self.control_bar.is_qt_backend:
+            self._tray.upgrade_to_embedded(self.control_bar.send_tray_status)
         if self._enable_hooks:
             self.safety.start()
 
@@ -484,21 +489,28 @@ class PrismDeskRuntime:
     def start_tray(
         self, transport: str = "stdio", http_url: str | None = None, log_path: str | None = None
     ) -> bool:
-        """Show the PrismDesk tray icon (Windows), unified inside Glass UI when available."""
+        """Show a single desktop-wide PrismDesk tray icon without eagerly booting Glass UI.
+
+        Idle MCP clients avoid launching the ~130 MB PySide6 ``glass_ui`` subprocess until
+        ``--show-bar`` is passed or an MCP tool invokes ``start()``. Multiple open MCP clients
+        share one system tray icon via ``TrayController(single_instance=True)``.
+        """
         self._tray_info = {"transport": transport, "http_url": http_url, "log_path": log_path}
         embedded_sink = None
         if self.control_bar.enabled:
-            try:
-                self.control_bar.start()
-                if self.control_bar.is_qt_backend:
-                    embedded_sink = self.control_bar.send_tray_status
-            except Exception:
-                embedded_sink = None
+            if self._show_bar_on_start and not self.control_bar.is_qt_backend:
+                try:
+                    self.control_bar.start()
+                except Exception:
+                    pass
+            if self.control_bar.is_qt_backend:
+                embedded_sink = self.control_bar.send_tray_status
         if self._tray is None:
             self._tray = TrayController(
                 self.tray_status,
                 self._on_tray_command,
                 embedded_sink=embedded_sink,
+                single_instance=True,
             )
         return self._tray.start()
 
@@ -509,6 +521,7 @@ class PrismDeskRuntime:
         return {
             "version": __version__,
             "pid": os.getpid(),
+            "client": self._client_name,
             "uptime_s": round(time.time() - self._started_at),
             "mode": snap.mode,
             "paused": snap.paused,
@@ -526,6 +539,13 @@ class PrismDeskRuntime:
             "child_log_exists": os.path.isfile(child_log),
             "activity": self.activity.snapshot(),
         }
+
+    def _on_embedded_tray_command(self, cmd: str) -> None:
+        """Route embedded tray commands through TrayController so Pause/Guide broadcasts to peers."""
+        if self._tray is not None:
+            self._tray.handle_embedded_command(cmd)
+        else:
+            self._on_tray_command(cmd)
 
     def _on_tray_command(self, cmd: str) -> None:
         """Handle tray menu commands. De-escalation and UI toggles only (never resume/hands-free)."""
