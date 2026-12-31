@@ -289,9 +289,13 @@ class PrismTrayWidget:
         self._menu = QMenu() if self._available else None
         self._status: dict[str, Any] = {}
         self._icon_key: tuple[str, bool] | None = None
+        self._tooltip_text: str | None = None
+        self._submenus: list[Any] = []
 
         if self._available and self._tray is not None and self._menu is not None:
             self._menu.setStyleSheet(TRAY_MENU_QSS)
+            self._menu.aboutToShow.connect(self._rebuild_menu)
+            self._menu.triggered.connect(self._on_menu_triggered)
             self._tray.activated.connect(self._on_activated)
             self._tray.setContextMenu(self._menu)
             self._tray.setIcon(make_luminous_prism_icon(MODE_COLORS["supervised"], False))
@@ -317,6 +321,36 @@ class PrismTrayWidget:
             if self._on_command:
                 self._on_command(action_id)
 
+    def _on_menu_triggered(self, action: Any) -> None:
+        action_id = action.data() if action is not None else None
+        if isinstance(action_id, str) and action_id:
+            self._do_action(action_id)
+
+    def _clear_menu(self) -> None:
+        """Explicitly detach and schedule C++ deletion of child QMenus/QActions (prevents Qt leaks)."""
+        if self._menu is None:
+            return
+        for sub in self._submenus:
+            try:
+                for act in list(sub.actions()):
+                    sub.removeAction(act)
+                    act.setParent(None)
+                    act.deleteLater()
+                sub.clear()
+                sub.setParent(None)
+                sub.deleteLater()
+            except Exception:
+                pass
+        self._submenus.clear()
+        for act in list(self._menu.actions()):
+            try:
+                self._menu.removeAction(act)
+                act.setParent(None)
+                act.deleteLater()
+            except Exception:
+                pass
+        self._menu.clear()
+
     def _fill_menu(self, qmenu: Any, items: list[dict[str, Any]]) -> None:
         from PySide6.QtGui import QAction
 
@@ -327,6 +361,7 @@ class PrismTrayWidget:
             elif kind == "submenu":
                 sub = qmenu.addMenu(item["text"])
                 sub.setStyleSheet(TRAY_MENU_QSS)
+                self._submenus.append(sub)
                 self._fill_menu(sub, item["items"])
             else:
                 act = QAction(item["text"], qmenu)
@@ -334,8 +369,15 @@ class PrismTrayWidget:
                     act.setEnabled(False)
                 else:
                     act.setEnabled(bool(item.get("enabled", True)))
-                    act.triggered.connect(lambda _=False, i=item["id"]: self._do_action(i))
+                    act.setData(item["id"])
                 qmenu.addAction(act)
+
+    def _rebuild_menu(self) -> None:
+        """Build the context menu on demand (only when opened by the user, never on idle ticks)."""
+        if not self._available or self._menu is None:
+            return
+        self._clear_menu()
+        self._fill_menu(self._menu, build_menu_model(self._status))
 
     def refresh(self) -> None:
         if not self._available or self._tray is None or self._menu is None:
@@ -345,10 +387,10 @@ class PrismTrayWidget:
         if key != self._icon_key:
             self._tray.setIcon(make_luminous_prism_icon(*key))
             self._icon_key = key
-        self._tray.setToolTip(build_tooltip(st))
-        if not self._menu.isVisible():
-            self._menu.clear()
-            self._fill_menu(self._menu, build_menu_model(st))
+        tip = build_tooltip(st)
+        if tip != self._tooltip_text:
+            self._tray.setToolTip(tip)
+            self._tooltip_text = tip
 
     def update_status(self, status: dict[str, Any]) -> None:
         if isinstance(status, dict):
@@ -362,11 +404,13 @@ class PrismTrayWidget:
         if reason == QSystemTrayIcon.Trigger and self._menu is not None:
             self.refresh()
             # Use exec() rather than bare popup() so clicking outside dismisses reliably on Windows.
+            # aboutToShow rebuilds the menu right before it opens.
             self._menu.exec(QCursor.pos())
         elif reason == QSystemTrayIcon.DoubleClick:
             self._do_action("open_log")
 
     def hide(self) -> None:
+        self._clear_menu()
         if self._tray is not None:
             try:
                 self._tray.hide()

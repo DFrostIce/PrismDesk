@@ -728,7 +728,9 @@ class TrayController:
             )
             line = json.dumps(status, default=str, sort_keys=True)
             now = time.monotonic()
-            if line == last_sent_json and (now - last_sent_mono) <= 10.0:
+            has_recent = bool((status.get("activity") or {}).get("last_at"))
+            periodic_due = has_recent and (now - last_sent_mono) > 30.0
+            if line == last_sent_json and not periodic_due:
                 continue
             if embedded_active and sink is not None:
                 try:
@@ -757,7 +759,8 @@ class TrayController:
             status = self._safe_status()
             line = json.dumps(status, default=str, sort_keys=True)
             now = time.monotonic()
-            if line != last or now - last_sent > 10.0:
+            has_recent = bool((status.get("activity") or {}).get("last_at"))
+            if line != last or (has_recent and now - last_sent > 30.0):
                 sink = self._embedded_sink
                 if sink is None:
                     self._embedded_active = False
@@ -775,9 +778,11 @@ class TrayController:
         last = ""
         last_sent = 0.0
         while not self._stop.is_set() and proc.poll() is None:
-            line = json.dumps(self._safe_status(), default=str, sort_keys=True)
+            status = self._safe_status()
+            line = json.dumps(status, default=str, sort_keys=True)
             now = time.monotonic()
-            if line != last or now - last_sent > 10.0:
+            has_recent = bool((status.get("activity") or {}).get("last_at"))
+            if line != last or (has_recent and now - last_sent > 30.0):
                 try:
                     assert proc.stdin is not None
                     proc.stdin.write(line + "\n")

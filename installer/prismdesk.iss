@@ -3,7 +3,7 @@
 ;   ISCC.exe /DMyAppVersion=0.4.1 /DSourceDir=..\dist\PrismDesk-Windows-x64 /DOutputDir=..\dist installer\prismdesk.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.3"
+  #define MyAppVersion "0.4.4"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist\PrismDesk-Windows-x64"

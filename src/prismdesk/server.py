@@ -522,7 +522,7 @@ class PrismDeskRuntime:
             "version": __version__,
             "pid": os.getpid(),
             "client": self._client_name,
-            "uptime_s": round(time.time() - self._started_at),
+            "started_at": round(self._started_at),
             "mode": snap.mode,
             "paused": snap.paused,
             "pause_reason": snap.pause_reason,

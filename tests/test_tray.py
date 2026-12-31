@@ -364,3 +364,105 @@ def test_start_tray_does_not_eagerly_spawn_glass_ui_when_bar_hidden(tmp_path, mo
         assert runtime._tray is not None and runtime._tray._single_instance is True
     finally:
         runtime.close()
+
+
+def test_tray_status_is_stable_when_idle_no_per_second_churn(rt):
+    s1 = json.dumps(rt.tray_status(), sort_keys=True)
+    time.sleep(1.05)
+    s2 = json.dumps(rt.tray_status(), sort_keys=True)
+    assert s1 == s2  # must not embed volatile uptime_s that forces 1 Hz tray rebuilds
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="tray icon is Windows-only")
+def test_tray_ui_does_not_leak_memory_on_repeated_status_updates():
+    """Regression test for the 10+ GiB QMenu.clear() leak under continuous status updates."""
+    from prismdesk.job_object import direct_python_command
+
+    cmd, env = direct_python_command(["-u", "-m", "prismdesk.tray_ui"])
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        text=True,
+    )
+    try:
+        assert proc.stdin is not None
+        # Warm up Qt tray icon
+        proc.stdin.write(json.dumps(_status()) + "\n")
+        proc.stdin.flush()
+        time.sleep(0.8)
+        if proc.poll() is not None:
+            pytest.skip("System tray unavailable in this session")
+
+        # Hammer with 300 rapid status updates (previously ~34 MB leaked in 300 updates!)
+        for i in range(300):
+            proc.stdin.write(json.dumps(_status(pid=1000 + (i % 5))) + "\n")
+        proc.stdin.flush()
+        time.sleep(0.6)
+
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+            _fields_ = [
+                ("cb", wt.DWORD),
+                ("PageFaultCount", wt.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+                ("PrivateUsage", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        pmc = PROCESS_MEMORY_COUNTERS_EX()
+        pmc.cb = ctypes.sizeof(pmc)
+        h = k32.OpenProcess(0x1000, False, proc.pid)
+        assert h
+        try:
+            ok = psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb)
+            assert ok
+            priv_before = pmc.PrivateUsage
+        finally:
+            k32.CloseHandle(h)
+
+        # Send 600 more updates; memory growth must stay well under 2 MB (was ~70 MB before fix!)
+        for i in range(600):
+            proc.stdin.write(json.dumps(_status(pid=2000 + (i % 5))) + "\n")
+        proc.stdin.flush()
+        time.sleep(0.8)
+
+        h = k32.OpenProcess(0x1000, False, proc.pid)
+        assert h
+        try:
+            ok = psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb)
+            assert ok
+            priv_after = pmc.PrivateUsage
+        finally:
+            k32.CloseHandle(h)
+
+        delta_mb = (priv_after - priv_before) / (1024 * 1024)
+        assert delta_mb < 2.0, f"tray_ui leaked {delta_mb:.2f} MB across 600 status updates"
+    finally:
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
